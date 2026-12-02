@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "personal-ai-hub"
+version = "0.3.0"
+description = "Local-first personal context and explicit delegation hub for multiple AI clients."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=1.29,<2",
+    "pydantic>=2,<3",
+    "typing-extensions>=4.12",
+    "httpx[socks]>=0.27",
+    "PyJWT[crypto]>=2.10,<3",
+]
+
+[project.scripts]
+personal-ai-hub = "personal_ai_hub.cli:main"
+
+[tool.setuptools]
+packages = ["personal_ai_hub"]

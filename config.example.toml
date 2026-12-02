@@ -1,0 +1,43 @@
+# Personal AI Hub 配置文件示例（模板保留在仓库中）
+# 实际运行时配置文件应位于仓库外的数据目录：%LOCALAPPDATA%\PersonalAIHub\config.toml
+
+[server]
+host = "127.0.0.1"
+port = 18765
+# 可选。已有桥接客户端发送 Origin 时，登记其 chrome-extension://<id>。
+allowed_extension_origins = []
+
+[brief]
+max_total_tokens = 800
+max_pending_shown = 3
+
+[privacy]
+redact_home_path = true
+[privacy.global_aliases]
+# 可为简报和部分工具输出配置脱敏替换词。
+# "PrivateWorkspace" = "ExampleOrg"
+
+[telegram]
+enabled = false
+# 也可通过本机环境变量 PAH_TELEGRAM_BOT_TOKEN 提供
+bot_token = ""
+# 默认直连。需要代理时填写实际地址，例如 http://127.0.0.1:7890。
+proxy_url = ""
+progress_edit_interval_sec = 1.8
+
+[router]
+# 开启后脱敏召回的路由上下文。已识别的敏感问题始终对召回上下文脱敏。
+strict_privacy = false
+# 约束敏感问题的自动选路和执行回退，例如 ["codex"]。
+sensitive_allowed_agents = []
+
+[providers]
+# 路由调用 Claude Code 时，默认读取用户 Claude 设置中的 CC Switch 渠道。
+follow_cc_switch = true
+
+[memory]
+# 已配置输出目录时，daemon 可调用摘要器整理本机会话。
+enabled = true
+summarizer = "codex"
+# 留空时，使用第一个已登记 Obsidian 目录下的 _ai_memory/。
+output_dir = ""
