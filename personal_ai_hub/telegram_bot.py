@@ -615,58 +615,86 @@ class TelegramRemoteController:
                     await queue.put(upd)
         return len(updates)
 
+    def _redact_token(self, text: str) -> str:
+        token = self.cfg.telegram.bot_token.strip()
+        return text.replace(token, "<redacted>") if token else text
+
     async def run_forever(self, stop_event: asyncio.Event) -> None:
-        queue = asyncio.Queue()
-        async with self._client() as client:
-            async def process_in_order() -> None:
-                while True:
-                    update = await queue.get()
-                    try:
-                        await self.process_update(client, update)
-                    except Exception:
-                        logging.getLogger(__name__).warning("could not process Telegram update %s", update["update_id"])
+        logger = logging.getLogger(__name__)
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
 
-            async def reminder_loop() -> None:
-                # Wait briefly on startup, then check periodically for unsent due-date reminders.
-                initial_delay = 10.0
-                while not stop_event.is_set():
-                    try:
-                        await asyncio.wait_for(stop_event.wait(), timeout=initial_delay)
-                        return
-                    except asyncio.TimeoutError:
-                        initial_delay = float(reminders.DEFAULT_CHECK_INTERVAL_SEC)
-                    try:
-                        owners = sorted(auth_policy.get_telegram_owners(self.home))
-                        if not owners:
-                            continue
-                        cfg = auth_policy.load_runtime_config(self.home, include_env=True)
-                        all_due = await asyncio.to_thread(
-                            reminders.scan_due_items, cfg.sources.obsidian_dirs
-                        )
-                        pending = await asyncio.to_thread(reminders.filter_unsent, self.home, all_due)
-                        if not pending:
-                            continue
-                        msg = reminders.format_reminder_message(pending, cfg=cfg)
+        async def process_in_order() -> None:
+            while True:
+                update = await queue.get()
+                try:
+                    async with self._client() as action_client:
+                        await self.process_update(action_client, update)
+                except Exception:
+                    logger.warning("could not process Telegram update %s", update["update_id"], exc_info=True)
+
+        async def reminder_loop() -> None:
+            # Wait briefly on startup, then check periodically for unsent due-date reminders.
+            initial_delay = 10.0
+            while not stop_event.is_set():
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=initial_delay)
+                    return
+                except asyncio.TimeoutError:
+                    initial_delay = float(reminders.DEFAULT_CHECK_INTERVAL_SEC)
+                try:
+                    owners = sorted(auth_policy.get_telegram_owners(self.home))
+                    if not owners:
+                        continue
+                    cfg = auth_policy.load_runtime_config(self.home, include_env=True)
+                    all_due = await asyncio.to_thread(
+                        reminders.scan_due_items, cfg.sources.obsidian_dirs
+                    )
+                    pending = await asyncio.to_thread(reminders.filter_unsent, self.home, all_due)
+                    if not pending:
+                        continue
+                    msg = reminders.format_reminder_message(pending, cfg=cfg)
+                    async with self._client() as rem_client:
                         for owner_id in owners:
-                            await self._send_chunks(client, owner_id, msg)
-                        await asyncio.to_thread(reminders.mark_sent, self.home, pending)
-                    except Exception:
-                        logging.getLogger(__name__).warning("proactive reminder check failed", exc_info=True)
+                            await self._send_chunks(rem_client, owner_id, msg)
+                    await asyncio.to_thread(reminders.mark_sent, self.home, pending)
+                except Exception:
+                    logger.warning("proactive reminder check failed", exc_info=True)
 
-            worker = asyncio.create_task(process_in_order())
-            rem_worker = asyncio.create_task(reminder_loop())
-            try:
-                backoff = 1.5
-                while not stop_event.is_set():
+        worker = asyncio.create_task(process_in_order())
+        rem_worker = asyncio.create_task(reminder_loop())
+        poll_client: httpx.AsyncClient | None = None
+        try:
+            backoff = 1.5
+            while not stop_event.is_set():
+                if poll_client is None:
+                    poll_client = self._client()
+                try:
+                    await self.poll_once(poll_client, timeout=20, queue=queue)
+                    backoff = 1.5
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "Telegram poll failed (%s: %s); rebuilding HTTP client and retrying in %.1fs",
+                        type(exc).__name__,
+                        self._redact_token(str(exc)),
+                        backoff,
+                    )
                     try:
-                        await self.poll_once(client, timeout=20, queue=queue)
-                        backoff = 1.5
-                    except (httpx.HTTPError, RuntimeError):
-                        try:
-                            await asyncio.wait_for(stop_event.wait(), timeout=backoff)
-                        except asyncio.TimeoutError:
-                            backoff = min(30.0, backoff * 2)
-            finally:
-                worker.cancel()
-                rem_worker.cancel()
-                await asyncio.gather(worker, rem_worker, return_exceptions=True)
+                        await poll_client.aclose()
+                    except Exception:
+                        pass
+                    poll_client = None
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=backoff)
+                    except asyncio.TimeoutError:
+                        backoff = min(30.0, backoff * 2)
+        finally:
+            if poll_client is not None:
+                try:
+                    await poll_client.aclose()
+                except Exception:
+                    pass
+            worker.cancel()
+            rem_worker.cancel()
+            await asyncio.gather(worker, rem_worker, return_exceptions=True)

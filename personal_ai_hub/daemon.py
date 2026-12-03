@@ -179,7 +179,7 @@ def build_scoped_http_mcp(
     return mcp
 
 
-def create_app(home: Path) -> Starlette:
+def create_app(home: Path, *, runtime_status: dict[str, dict[str, Any]] | None = None) -> Starlette:
     home = auth_policy.ensure_outside_repo(home)
     if not (home / "shared.sqlite3").is_file():
         raise ValueError("run 'personal-ai-hub init' with this --home directory before starting daemon")
@@ -216,7 +216,12 @@ def create_app(home: Path) -> Starlette:
             origin = _check_origin(request, cfg.server.allowed_extension_origins)
         except PermissionError as exc:
             return JSONResponse({"error": str(exc)}, status_code=403)
-        return JSONResponse({"status": "ok", "version": __version__}, headers=_cors_headers(origin))
+        payload: dict[str, Any] = {"status": "ok", "version": __version__}
+        if runtime_status is not None:
+            payload["services"] = {k: dict(v) for k, v in runtime_status.items()}
+            if any(v.get("state") == "error" for v in runtime_status.values()):
+                payload["status"] = "degraded"
+        return JSONResponse(payload, headers=_cors_headers(origin))
 
     async def list_projects(request: Request) -> Response:
         try:
@@ -443,23 +448,86 @@ async def _memory_background_loop(home: Path, stop_event: asyncio.Event) -> None
             continue
 
 
+async def _supervise_task(
+    name: str,
+    coro_factory: Any,
+    stop_event: asyncio.Event,
+    runtime_status: dict[str, dict[str, Any]],
+    *,
+    initial_backoff: float = 2.0,
+) -> None:
+    """Keep a background service alive across unexpected crashes with exponential backoff."""
+    logger = logging.getLogger("personal_ai_hub.daemon")
+    backoff = initial_backoff
+    restarts = 0
+    while not stop_event.is_set():
+        runtime_status[name] = {"state": "running", "restarts": restarts}
+        try:
+            await coro_factory()
+            if not stop_event.is_set():
+                restarts += 1
+                runtime_status[name] = {"state": "restarting", "restarts": restarts}
+                logger.warning("background service %s exited unexpectedly; restarting in %.1fs", name, backoff)
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=backoff)
+                    return
+                except asyncio.TimeoutError:
+                    backoff = min(30.0, backoff * 2)
+            else:
+                runtime_status[name] = {"state": "stopped", "restarts": restarts}
+                return
+        except asyncio.CancelledError:
+            runtime_status[name] = {"state": "stopped", "restarts": restarts}
+            raise
+        except Exception as exc:
+            restarts += 1
+            runtime_status[name] = {"state": "error", "restarts": restarts, "last_error": type(exc).__name__}
+            logger.exception("background service %s crashed; restarting in %.1fs", name, backoff)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=backoff)
+                return
+            except asyncio.TimeoutError:
+                backoff = min(30.0, backoff * 2)
+
+
 async def _serve(home: Path, port: int | None) -> None:
+    logger = logging.getLogger("personal_ai_hub.daemon")
     cfg = auth_policy.load_runtime_config(home)
     bind_port = port or cfg.server.port
-    app = create_app(home)
+    runtime_status: dict[str, dict[str, Any]] = {}
+    app = create_app(home, runtime_status=runtime_status)
 
     stop_event = asyncio.Event()
     tasks: list[asyncio.Task[Any]] = []
 
-    if cfg.telegram.enabled and cfg.telegram.bot_token.strip():
+    tg_enabled = bool(cfg.telegram.enabled and cfg.telegram.bot_token.strip())
+    if tg_enabled:
         from .telegram_bot import TelegramRemoteController
 
-        tg = TelegramRemoteController(home, cfg)
-        tasks.append(asyncio.create_task(tg.run_forever(stop_event)))
+        tasks.append(
+            asyncio.create_task(
+                _supervise_task(
+                    "telegram",
+                    lambda: TelegramRemoteController(home).run_forever(stop_event),
+                    stop_event,
+                    runtime_status,
+                )
+            )
+        )
 
     if cfg.memory.enabled:
-        tasks.append(asyncio.create_task(_memory_background_loop(home, stop_event)))
+        tasks.append(
+            asyncio.create_task(
+                _supervise_task(
+                    "memory",
+                    lambda: _memory_background_loop(home, stop_event),
+                    stop_event,
+                    runtime_status,
+                )
+            )
+        )
 
+    logger.info("daemon starting on 127.0.0.1:%s (telegram=%s, memory=%s)", bind_port, tg_enabled, cfg.memory.enabled)
     uvi_srv = uvicorn.Server(build_uvicorn_config(app, bind_port))
     try:
         await uvi_srv.serve()

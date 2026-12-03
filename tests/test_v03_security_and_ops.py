@@ -902,6 +902,101 @@ class V03SecurityAndAcceptanceTests(unittest.TestCase):
 
         asyncio.run(run_restart_flow())
 
+    def test_telegram_polling_recovers_from_unexpected_errors_and_rebuilds_client(self):
+        async def run_recovery():
+            stop = asyncio.Event()
+            cfg = auth_policy.RuntimeConfig(telegram=auth_policy.TelegramSettings(bot_token="secret-bot-token"))
+            bot = telegram_bot.TelegramRemoteController(self.home, cfg)
+
+            client_builds = 0
+            real_client = bot._client
+
+            def counting_client():
+                nonlocal client_builds
+                client_builds += 1
+                return real_client()
+
+            attempts = 0
+            processed: list[int] = []
+            processed_event = asyncio.Event()
+
+            async def flaky_api(client, method, payload):
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise json.JSONDecodeError("bad gateway html secret-bot-token", "", 0)
+                if attempts == 2:
+                    raise OSError("sleep wake reset")
+                if attempts == 3:
+                    return [{"update_id": 10, "message": {"text": "/status"}}]
+                await processed_event.wait()
+                stop.set()
+                return []
+
+            async def fake_process(client, update):
+                processed.append(update["update_id"])
+                processed_event.set()
+
+            orig_wait_for = asyncio.wait_for
+
+            async def fast_wait_for(awaitable, timeout):
+                return await orig_wait_for(awaitable, timeout=min(timeout, 0.01))
+
+            with (
+                patch.object(bot, "_client", side_effect=counting_client),
+                patch.object(bot, "_api", side_effect=flaky_api),
+                patch.object(bot, "process_update", side_effect=fake_process),
+                patch.object(telegram_bot.asyncio, "wait_for", side_effect=fast_wait_for),
+                self.assertLogs("personal_ai_hub.telegram_bot", level="WARNING") as logs,
+            ):
+                await orig_wait_for(bot.run_forever(stop), timeout=3)
+
+            self.assertEqual(processed, [10])
+            self.assertGreaterEqual(client_builds, 4)  # 3 poll clients + 1 action client
+            joined_logs = "\n".join(logs.output)
+            self.assertIn("JSONDecodeError", joined_logs)
+            self.assertNotIn("secret-bot-token", joined_logs)
+
+        asyncio.run(run_recovery())
+
+    def test_daemon_supervise_task_restarts_and_health_reports_services(self):
+        async def run_supervision():
+            stop = asyncio.Event()
+            runtime_status: dict[str, dict] = {}
+            app = daemon.create_app(self.home, runtime_status=runtime_status)
+            transport = httpx.ASGITransport(app=app)
+            calls = 0
+
+            async def flaky_worker():
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise ValueError("simulated crash")
+                await stop.wait()
+
+            with self.assertLogs("personal_ai_hub.daemon", level="ERROR"):
+                sup = asyncio.create_task(
+                    daemon._supervise_task("telegram", flaky_worker, stop, runtime_status, initial_backoff=0.02)
+                )
+                await asyncio.sleep(0.06)
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18765") as c:
+                    res = (await c.get("/api/v1/health")).json()
+                stop.set()
+                await asyncio.wait_for(sup, timeout=2)
+
+            self.assertEqual(calls, 2)
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["services"]["telegram"]["state"], "running")
+            self.assertEqual(res["services"]["telegram"]["restarts"], 1)
+
+            # Verify degraded status when a service is in error state
+            runtime_status["telegram"] = {"state": "error", "restarts": 2, "last_error": "OSError"}
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18765") as c:
+                degraded = (await c.get("/api/v1/health")).json()
+            self.assertEqual(degraded["status"], "degraded")
+
+        asyncio.run(run_supervision())
+
 
 if __name__ == "__main__":
     unittest.main()
