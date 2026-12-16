@@ -178,6 +178,37 @@ def register_assistant_tools(server: FastMCP, home) -> None:
         )
         return {"matches": matches}
 
+    @server.tool(annotations=ro)
+    def get_session_turns(
+        session_id: Annotated[str, Field(min_length=1, max_length=160, description="Session ID from get_recent_sessions or search_sessions")],
+        last_n: Annotated[int, Field(strict=True, ge=1, le=20, description="Number of turns to return")] = 4,
+        turn_index: Annotated[int | None, Field(ge=0, description="Optional starting turn_index (or target turn when char_offset > 0)")] = None,
+        char_offset: Annotated[int, Field(strict=True, ge=0, description="Character offset for paginating a long turn")] = 0,
+        max_chars: Annotated[int, Field(strict=True, ge=200, le=episodes.MAX_TURN_READ_CHARS, description="Total character budget for this page")] = episodes.DEFAULT_TURN_READ_CHARS,
+    ) -> dict[str, Any]:
+        """Read full or paginated turns of a session by session_id. Check has_more/next_offset to paginate long turns, and storage_truncated to detect >250k storage caps."""
+        t0 = time.monotonic()
+        result = episodes.get_session_turns(
+            home,
+            session_id,
+            last_n=last_n,
+            turn_index=turn_index,
+            char_offset=char_offset,
+            max_chars=max_chars,
+            auto_sync=True,
+        )
+        query_logger.log_query_event(
+            home,
+            surface="mcp",
+            action="get_session_turns",
+            session_id=session_id,
+            turn_index=turn_index,
+            char_offset=char_offset,
+            returned_turns=len(result.get("turns", [])),
+            ms=int((time.monotonic() - t0) * 1000),
+        )
+        return result
+
 
 def build_assistant_server(home, *, stateless_http: bool = False):
     """Build unified personal-assistant MCP exposing Obsidian, source listing, memory, and routed ask_agent."""

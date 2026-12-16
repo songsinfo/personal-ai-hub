@@ -390,6 +390,609 @@ class MemoryHarvesterTests(unittest.TestCase):
         self.assertEqual(rec["obsidian_hits"], 1)
         self.assertNotIn("sk-secret999", json.dumps(rec))
 
+    def test_agy_full_log_migration_preserves_consolidation_and_paginates_turns(self):
+        logs_dir = self.agy_root / "conv-mig" / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+        compact_p = logs_dir / "transcript.jsonl"
+        compact_lines = [
+            {
+                "type": "USER_INPUT",
+                "created_at": "2026-12-01T10:00:00Z",
+                "content": "<USER_REQUEST>帮我设计浏览器侧边栏目录插件</USER_REQUEST>",
+            },
+            {
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-01T10:00:10Z",
+                "content": "前半段方案\n<... truncated 7543 bytes>\n后半段结尾",
+            },
+        ]
+        compact_p.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in compact_lines) + "\n", encoding="utf-8")
+
+        roots = {"agy": self.agy_root, "claude": self.claude_root, "codex": self.codex_root}
+        episodes.sync_episodes(self.home, roots=roots)
+
+        # Simulate prior consolidation completion on compact transcript.jsonl
+        conn = episodes.open_episodes_db(self.home)
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE episode_sources SET consolidated_turns=2, status='consolidated', last_consolidated_at='2026-12-01T12:00:00Z' WHERE session_id='agy:conv-mig'"
+                )
+        finally:
+            conn.close()
+
+        # Now add transcript_full.jsonl with a 15,000-char untruncated reply + huge GENERIC tool line
+        full_reply = "前半段方案：" + ("核心细节A" * 2800) + "：后半段结尾"
+        self.assertGreater(len(full_reply), 14000)
+        full_p = logs_dir / "transcript_full.jsonl"
+        full_lines = [
+            compact_lines[0],
+            {"type": "GENERIC", "content": "TOOL_DUMP " * 5000},
+            {
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-01T10:00:10Z",
+                "content": full_reply,
+            },
+        ]
+        full_p.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in full_lines) + "\n", encoding="utf-8")
+
+        # Sync must smoothly migrate file_path without UNIQUE collision and preserve consolidated status!
+        episodes.sync_episodes(self.home, roots=roots)
+        conn = episodes.open_episodes_db(self.home)
+        try:
+            src_row = dict(conn.execute("SELECT * FROM episode_sources WHERE session_id='agy:conv-mig'").fetchone())
+        finally:
+            conn.close()
+        self.assertTrue(src_row["file_path"].endswith("transcript_full.jsonl"))
+        self.assertEqual(src_row["consolidated_turns"], 2)
+        self.assertEqual(src_row["status"], "consolidated")
+        self.assertEqual(src_row["last_consolidated_at"], "2026-12-01T12:00:00Z")
+
+        # Paginate full reply via get_session_turns
+        page1 = episodes.get_session_turns(
+            self.home, "agy:conv-mig", turn_index=1, last_n=1, max_chars=10000, auto_sync=False
+        )
+        self.assertTrue(page1["found"])
+        t1 = page1["turns"][0]
+        self.assertEqual(t1["stored_chars"], len(full_reply))
+        self.assertEqual(t1["original_chars"], len(full_reply))
+        self.assertFalse(t1["storage_truncated"])
+        self.assertTrue(t1["has_more"])
+        self.assertEqual(t1["next_offset"], 10000)
+
+        page2 = episodes.get_session_turns(
+            self.home, "agy:conv-mig", turn_index=1, char_offset=t1["next_offset"], max_chars=10000, auto_sync=False
+        )
+        t2 = page2["turns"][0]
+        self.assertFalse(t2["has_more"])
+        self.assertIsNone(t2["next_offset"])
+        self.assertEqual(t1["content"] + t2["content"], full_reply)
+
+    def test_parser_version_reindexes_unchanged_claude_and_marks_250k_storage_cap(self):
+        claude_file = self.claude_root / "proj-long" / "sess-long.jsonl"
+        claude_file.parent.mkdir(parents=True)
+        long_claude = "架构设计详述-" + ("模块拆分说明" * 2000)
+        huge_paste = ("日志行内容-" * 42000) + "sk-abcdef1234567890abcdef1234567890"
+        self.assertGreater(len(long_claude), 12000)
+        self.assertGreater(len(huge_paste), episodes.MAX_TURN_CHARS)
+
+        lines = [
+            {
+                "type": "user",
+                "timestamp": "2026-12-02T09:00:00Z",
+                "message": {"content": huge_paste},
+            },
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-02T09:01:00Z",
+                "message": {"content": long_claude},
+            },
+        ]
+        claude_file.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n", encoding="utf-8")
+        roots = {"agy": self.agy_root, "claude": self.claude_root, "codex": self.codex_root}
+        episodes.sync_episodes(self.home, roots=roots)
+
+        # Simulate legacy v1 row where content had been truncated to 8000 chars and mtime/size did NOT change
+        conn = episodes.open_episodes_db(self.home)
+        try:
+            with conn:
+                conn.execute("UPDATE turns SET content=substr(content, 1, 8000), raw_chars=8000 WHERE session_id='claude:sess-long' AND turn_index=1")
+                conn.execute(
+                    "UPDATE episode_sources SET parser_version=1, consolidated_turns=2, status='consolidated' WHERE session_id='claude:sess-long'"
+                )
+        finally:
+            conn.close()
+
+        # Ordinary sync (force=False) must detect parser_version=1 < PARSER_VERSION, re-parse, and keep consolidated_turns!
+        sync_out = episodes.sync_episodes(self.home, roots=roots, force=False)
+        self.assertEqual(sync_out["updated_sessions"], 1)
+
+        res_u = episodes.get_session_turns(self.home, "claude:sess-long", turn_index=0, last_n=1, max_chars=1000, auto_sync=False)
+        tu = res_u["turns"][0]
+        self.assertTrue(tu["storage_truncated"])
+        self.assertEqual(tu["stored_chars"], episodes.MAX_TURN_CHARS)
+        self.assertGreater(tu["original_chars"], episodes.MAX_TURN_CHARS)
+
+        res_a = episodes.get_session_turns(self.home, "claude:sess-long", turn_index=1, last_n=1, max_chars=20000, auto_sync=False)
+        ta = res_a["turns"][0]
+        self.assertFalse(ta["storage_truncated"])
+        self.assertEqual(ta["stored_chars"], len(long_claude))
+        self.assertEqual(ta["content"], long_claude)
+
+        conn = episodes.open_episodes_db(self.home)
+        try:
+            st = conn.execute("SELECT consolidated_turns, status, parser_version FROM episode_sources WHERE session_id='claude:sess-long'").fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(st["consolidated_turns"], 2)
+        self.assertEqual(st["status"], "consolidated")
+        self.assertEqual(st["parser_version"], episodes.PARSER_VERSION)
+
+    def test_budget_segmentation_never_skips_trailing_turns_or_stalls_on_huge_user_turn(self):
+        # Build a dense <1h session with a 30k-char USER turn followed by many turns exceeding 16k prompt budget
+        codex_p = self.codex_root / "rollout-dense.jsonl"
+        lines = [
+            {"type": "session_meta", "payload": {"id": "cx-dense", "cwd": str(self.root / "demo"), "source": "cli"}},
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-03T10:00:00Z",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "开头原话锚点：我偏好用 SQLite 存本地索引。" + ("长背景材料" * 6000)}],
+                },
+            },
+        ]
+        for i in range(1, 25):
+            role = "assistant" if i % 2 == 1 else "user"
+            txt = f"第{i}轮讨论内容：" + ("详细设计推演与参数对比" * 120)
+            lines.append(
+                {
+                    "type": "response_item",
+                    "timestamp": f"2026-12-03T10:{i:02d}:00Z",
+                    "payload": {
+                        "type": "message",
+                        "role": role,
+                        "content": [{"type": "input_text" if role == "user" else "output_text", "text": txt}],
+                    },
+                }
+            )
+        codex_p.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n", encoding="utf-8")
+        episodes.sync_episodes(self.home, roots={"agy": self.agy_root, "claude": self.claude_root, "codex": self.codex_root})
+
+        conn = episodes.open_episodes_db(self.home)
+        try:
+            all_turns = [dict(r) for r in conn.execute("SELECT * FROM turns WHERE session_id='codex:cx-dense' ORDER BY turn_index ASC")]
+        finally:
+            conn.close()
+        self.assertEqual(len(all_turns), 25)
+
+        segs = memory_consolidator.split_turns_into_segments(all_turns)
+        self.assertGreater(len(segs), 1)
+        # Every turn must appear in exactly one segment, and no formatted segment may exceed MAX_SEGMENT_PROMPT_CHARS
+        covered = [t["turn_index"] for seg in segs for t in seg["turns"]]
+        self.assertEqual(covered, list(range(25)))
+        for seg in segs:
+            prompt_txt = memory_consolidator._format_segment_prompt(seg)
+            self.assertLessEqual(len(prompt_txt), memory_consolidator.MAX_SEGMENT_PROMPT_CHARS)
+            self.assertNotIn("...(当前片段超长截断)...", prompt_txt)
+
+        # Even if MAX_SEGMENTS_PER_SESSION_RUN=1, cursor only advances to seg[0].end_turn_index + 1 and stays pending!
+        fake_resp = json.dumps(
+            {
+                "worth_saving": False,
+                "topic": "密集讨论",
+                "project": None,
+                "topics": [],
+                "summary_bullets": [],
+                "carryover": [],
+                "decisions": [],
+            }
+        )
+        with patch.object(memory_consolidator, "MAX_SEGMENTS_PER_SESSION_RUN", 1), patch.object(
+            executors, "call_structured_json", return_value=fake_resp
+        ):
+            memory_consolidator.consolidate_pending(self.home, limit=1, include_active=True, sleep_sec=0)
+
+        conn = episodes.open_episodes_db(self.home)
+        try:
+            mid = conn.execute("SELECT consolidated_turns, status FROM episode_sources WHERE session_id='codex:cx-dense'").fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(mid["consolidated_turns"], segs[0]["end_turn_index"] + 1)
+        self.assertLess(mid["consolidated_turns"], 25)
+        self.assertEqual(mid["status"], "pending")
+
+        # Next run finishes the remaining segments without losing a single turn
+        with patch.object(executors, "call_structured_json", return_value=fake_resp):
+            memory_consolidator.consolidate_pending(self.home, limit=1, include_active=True, sleep_sec=0)
+
+        conn = episodes.open_episodes_db(self.home)
+        try:
+            done = conn.execute("SELECT consolidated_turns, status FROM episode_sources WHERE session_id='codex:cx-dense'").fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(done["consolidated_turns"], 25)
+        self.assertEqual(done["status"], "skipped")
+
+    def test_review_regressions_pem_boundary_late_cwd_cursor_race_empty_full_and_legacy_web(self):
+        # 1. [P1] Cross-boundary PEM private key starting before 250k and ending past 250k+16k lookahead
+        pem_secret_chunk = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"
+        cross_boundary_msg = (
+            ("普通前置文本" * 41650)  # ~249,900 chars
+            + "\n-----BEGIN RSA PRIVATE KEY-----\n"
+            + (pem_secret_chunk + "\n") * 450  # ~24,000 chars -> END marker well past 250k + 16k
+            + "-----END RSA PRIVATE KEY-----\n尾部内容"
+        )
+        self.assertGreater(len(cross_boundary_msg), episodes.MAX_TURN_CHARS + episodes.SANITIZE_LOOKAHEAD_CHARS + 1000)
+
+        claude_pem = self.claude_root / "proj-pem" / "sess-pem.jsonl"
+        claude_pem.parent.mkdir(parents=True)
+        claude_pem.write_text(
+            json.dumps(
+                {
+                    "type": "user",
+                    "timestamp": "2026-12-05T10:00:00Z",
+                    "message": {"content": cross_boundary_msg},
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # 2. [P1] Antigravity workspace path appearing after char 4,200 must still match exclude_dirs
+        excl_root = Path("D:/excluded_agy_ws")
+        auth_policy.configure_memory_settings(self.home, add_exclude_dir=str(excl_root))
+        agy_late_dir = self.agy_root / "conv-late-cwd" / ".system_generated" / "logs"
+        agy_late_dir.mkdir(parents=True)
+        late_sys_line = {
+            "type": "SYSTEM_MESSAGE",
+            "content": ("A" * 5000) + " Active Workspaces: D:\\excluded_agy_ws\\subproj ",
+        }
+        late_user_line = {
+            "type": "USER_INPUT",
+            "created_at": "2026-12-05T10:05:00Z",
+            "content": "<USER_REQUEST>这段对话属于排除目录，不应送入摘要模型</USER_REQUEST>",
+        }
+        (agy_late_dir / "transcript_full.jsonl").write_text(
+            "\n".join(json.dumps(x, ensure_ascii=False) for x in (late_sys_line, late_user_line)) + "\n",
+            encoding="utf-8",
+        )
+
+        roots = {"agy": self.agy_root, "claude": self.claude_root, "codex": self.codex_root}
+        episodes.sync_episodes(self.home, roots=roots)
+
+        # Verify PEM body never entered turns or FTS
+        pem_turn = episodes.get_session_turns(self.home, "claude:sess-pem", turn_index=0, last_n=1, max_chars=32000, auto_sync=False)
+        self.assertTrue(pem_turn["turns"][0]["storage_truncated"])
+        self.assertEqual(episodes.search_sessions(self.home, pem_secret_chunk[:24], auto_sync=False), [])
+        conn = episodes.open_episodes_db(self.home)
+        try:
+            stored_pem_text = conn.execute("SELECT content FROM turns WHERE session_id='claude:sess-pem'").fetchone()[0]
+            late_cwd_val = conn.execute("SELECT cwd FROM episode_sources WHERE session_id='agy:conv-late-cwd'").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertNotIn(pem_secret_chunk, stored_pem_text)
+        self.assertIn("[REDACTED_PRIVATE_KEY]", stored_pem_text)
+        self.assertEqual(late_cwd_val.lower(), "d:\\excluded_agy_ws")
+
+        called_prompts: list[str] = []
+
+        def _check_not_excluded(cfg, provider, messages, schema, **kwargs):
+            prompt_blob = json.dumps(messages, ensure_ascii=False)
+            self.assertNotIn("conv-late-cwd", prompt_blob)
+            called_prompts.append(prompt_blob)
+            return json.dumps(
+                {
+                    "worth_saving": False,
+                    "topic": "pem",
+                    "project": None,
+                    "topics": [],
+                    "summary_bullets": [],
+                    "carryover": [],
+                    "decisions": [],
+                }
+            )
+
+        with patch.object(executors, "call_structured_json", side_effect=_check_not_excluded):
+            cons_excl = memory_consolidator.consolidate_pending(
+                self.home, limit=10, include_active=True, sleep_sec=0
+            )
+        self.assertEqual(cons_excl["excluded_marked"], 1)
+        self.assertEqual(len(called_prompts), 1)
+
+        # 3. [P2] Paginating to the end of turn 0 with char_offset > 0 must still report has_more_turns=True, next_turn_index=1
+        agy_pag_dir = self.agy_root / "conv-pag2" / ".system_generated" / "logs"
+        agy_pag_dir.mkdir(parents=True)
+        (agy_pag_dir / "transcript.jsonl").write_text(
+            "\n".join(
+                json.dumps(x, ensure_ascii=False)
+                for x in (
+                    {"type": "USER_INPUT", "created_at": "2026-12-05T11:00:00Z", "content": "甲" * 300},
+                    {"type": "PLANNER_RESPONSE", "created_at": "2026-12-05T11:00:05Z", "content": "乙" * 220},
+                )
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        episodes.sync_episodes(self.home, roots=roots)
+        p1 = episodes.get_session_turns(self.home, "agy:conv-pag2", turn_index=0, last_n=1, max_chars=200, auto_sync=False)
+        self.assertTrue(p1["turns"][0]["has_more"])
+        self.assertEqual(p1["turns"][0]["next_offset"], 200)
+        p2 = episodes.get_session_turns(self.home, "agy:conv-pag2", turn_index=0, char_offset=200, max_chars=200, auto_sync=False)
+        self.assertFalse(p2["turns"][0]["has_more"])
+        self.assertTrue(p2["has_more_turns"])
+        self.assertEqual(p2["next_turn_index"], 1)
+
+        # 5. [P2] Empty or dialog-less transcript_full.jsonl must NOT wipe existing compact turns or consolidated cursor
+        conn = episodes.open_episodes_db(self.home)
+        try:
+            with conn:
+                conn.execute("UPDATE episode_sources SET consolidated_turns=2, status='consolidated' WHERE session_id='agy:conv-pag2'")
+        finally:
+            conn.close()
+        (agy_pag_dir / "transcript_full.jsonl").write_text(
+            json.dumps({"type": "SYSTEM_MESSAGE", "content": "init only, no dialog turns yet"}) + "\n",
+            encoding="utf-8",
+        )
+        episodes.sync_episodes(self.home, roots=roots)
+        kept = episodes.get_session_turns(self.home, "agy:conv-pag2", last_n=2, auto_sync=False)
+        self.assertEqual(kept["total_turns"], 2)
+        self.assertEqual(len(kept["turns"]), 2)
+        conn = episodes.open_episodes_db(self.home)
+        try:
+            kept_src = conn.execute("SELECT consolidated_turns, status FROM episode_sources WHERE session_id='agy:conv-pag2'").fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(kept_src["consolidated_turns"], 2)
+        self.assertEqual(kept_src["status"], "consolidated")
+
+        # 4. [P2] Concurrent consolidation advancing cursor during file parse must not be rolled back by stale snapshot
+        orig_parse_claude = episodes.parse_claude_session
+
+        def _hooked_parse_claude(path, gk):
+            res = orig_parse_claude(path, gk)
+            if path.stem == "sess-pem":
+                c2 = episodes.open_episodes_db(self.home)
+                try:
+                    with c2:
+                        c2.execute(
+                            "UPDATE episode_sources SET consolidated_turns=1, status='consolidated', last_consolidated_at='2026-12-05T12:00:00Z' WHERE session_id='claude:sess-pem'"
+                        )
+                finally:
+                    c2.close()
+            return res
+
+        with patch.dict(
+            "personal_ai_hub.episodes.__dict__",
+            {},
+        ), patch.object(episodes, "parse_claude_session", side_effect=_hooked_parse_claude):
+            episodes.sync_episodes(self.home, roots=roots, force=True)
+
+        conn = episodes.open_episodes_db(self.home)
+        try:
+            race_src = conn.execute("SELECT consolidated_turns, status, last_consolidated_at FROM episode_sources WHERE session_id='claude:sess-pem'").fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(race_src["consolidated_turns"], 1)
+        self.assertEqual(race_src["status"], "consolidated")
+        self.assertEqual(race_src["last_consolidated_at"], "2026-12-05T12:00:00Z")
+
+        # 6. [P2] Real pre-v2 legacy DB vs fresh DB exact-8000-char web turn + one-time migration guard
+        legacy_home = self.root / "legacy_hub"
+        store.initialize(legacy_home)
+        import sqlite3
+
+        legacy_db = legacy_home / "episodes.sqlite3"
+        raw_conn = sqlite3.connect(str(legacy_db))
+        try:
+            with raw_conn:
+                # Exact pre-upgrade v0 schema (no parser_version, no raw_chars, user_version=0)
+                raw_conn.executescript(
+                    """
+                    CREATE TABLE episode_sources (
+                        file_path TEXT PRIMARY KEY,
+                        kind TEXT NOT NULL,
+                        session_id TEXT UNIQUE NOT NULL,
+                        cwd TEXT NOT NULL DEFAULT '',
+                        first_ts TEXT NOT NULL DEFAULT '',
+                        last_ts TEXT NOT NULL DEFAULT '',
+                        mtime_ns INTEGER NOT NULL,
+                        size INTEGER NOT NULL,
+                        turn_count INTEGER NOT NULL DEFAULT 0,
+                        parse_errors INTEGER NOT NULL DEFAULT 0,
+                        skipped_subagent INTEGER NOT NULL DEFAULT 0,
+                        consolidated_turns INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        last_consolidated_at TEXT NOT NULL DEFAULT ''
+                    );
+                    CREATE TABLE turns (
+                        id TEXT PRIMARY KEY,
+                        session_id TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        turn_index INTEGER NOT NULL,
+                        role TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        ts TEXT NOT NULL DEFAULT ''
+                    );
+                    """
+                )
+                raw_conn.execute(
+                    "INSERT INTO episode_sources VALUES('web://c/p/2026-11-01','web','web:2026-11-01:p','','2026-11-01T00:00:00Z','2026-11-01T00:00:00Z',1,8500,2,0,0,2,'consolidated','')"
+                )
+                raw_conn.execute(
+                    "INSERT INTO turns VALUES('web:2026-11-01:p:0','web:2026-11-01:p','web',0,'user',?,'2026-11-01T00:00:00Z')",
+                    ("短" * 500,),
+                )
+                raw_conn.execute(
+                    "INSERT INTO turns VALUES('web:2026-11-01:p:1','web:2026-11-01:p','web',1,'assistant',?,'2026-11-01T00:00:00Z')",
+                    ("旧" * 8000,),
+                )
+        finally:
+            raw_conn.close()
+
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        both_open = Barrier(2, timeout=10)
+        original_connect = sqlite3.connect
+
+        class ConcurrentOpen(sqlite3.Connection):
+            def executescript(self, sql):
+                both_open.wait()
+                return super().executescript(sql)
+
+        def open_legacy():
+            episodes.open_episodes_db(legacy_home).close()
+
+        with patch.object(
+            sqlite3, "connect", side_effect=lambda *a, **kw: original_connect(*a, factory=ConcurrentOpen, **kw)
+        ), ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.submit(open_legacy), pool.submit(open_legacy)
+            first.result()
+            second.result()
+
+        leg_res = episodes.get_session_turns(legacy_home, "web:2026-11-01:p", last_n=2, auto_sync=False)
+        self.assertFalse(leg_res["turns"][0]["storage_truncated"])
+        self.assertEqual(leg_res["turns"][0]["original_chars"], 500)
+        self.assertTrue(leg_res["turns"][1]["storage_truncated"])
+        self.assertIsNone(leg_res["turns"][1]["original_chars"])
+
+        # Now write a brand-new exact 8,000-char web message in both upgraded legacy_home AND fresh self.home:
+        # neither may be misclassified as truncated!
+        exact_8k = "新" * 8000
+        new_web_leg = episodes.record_web_episode(
+            legacy_home, client="chrome", project="library-search-demo", title="新八千字", text=exact_8k
+        )
+        new_web_fresh = episodes.record_web_episode(
+            self.home, client="chrome", project="library-search-demo", title="新八千字", text=exact_8k
+        )
+        for h_dir, w_sid in ((legacy_home, new_web_leg), (self.home, new_web_fresh)):
+            chk = episodes.get_session_turns(h_dir, w_sid, last_n=2, max_chars=12000, auto_sync=False)
+            ans_t = chk["turns"][-1]
+            self.assertEqual(ans_t["stored_chars"], 8000)
+            self.assertEqual(ans_t["original_chars"], 8000)
+            self.assertFalse(ans_t["storage_truncated"])
+
+        # Verify subsequent open_episodes_db performs zero write/migration/DDL SQL statements inside open_episodes_db()
+        executed_sql: list[str] = []
+        orig_connect = sqlite3.connect
+
+        def _traced_connect(*args, **kwargs):
+            c = orig_connect(*args, **kwargs)
+            c.set_trace_callback(executed_sql.append)
+            return c
+
+        with patch.object(sqlite3, "connect", side_effect=_traced_connect):
+            _ = episodes.get_session_turns(self.home, new_web_fresh, last_n=1, auto_sync=False)
+        self.assertTrue(any("PRAGMA user_version" in s for s in executed_sql))
+        self.assertFalse(
+            any(
+                s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE", "ALTER", "CREATE", "PRAGMA JOURNAL_MODE"))
+                for s in executed_sql
+            ),
+            f"unexpected write SQL during read: {executed_sql}",
+        )
+
+    def test_round2_partial_full_log_and_cleared_claude_file_sync(self):
+        roots = {"agy": self.agy_root, "claude": self.claude_root, "codex": self.codex_root}
+
+        # 1. Partial transcript_full.jsonl (1 turn) must NOT overwrite 3-turn archived compact transcript.jsonl
+        agy_dir = self.agy_root / "conv-partial" / ".system_generated" / "logs"
+        agy_dir.mkdir(parents=True)
+        compact_3 = [
+            {"type": "USER_INPUT", "created_at": "2026-12-06T01:00:00Z", "content": "第一问"},
+            {"type": "PLANNER_RESPONSE", "created_at": "2026-12-06T01:00:05Z", "content": "第一答（紧凑版）"},
+            {"type": "USER_INPUT", "created_at": "2026-12-06T01:01:00Z", "content": "第二问"},
+        ]
+        (agy_dir / "transcript.jsonl").write_text(
+            "\n".join(json.dumps(x, ensure_ascii=False) for x in compact_3) + "\n", encoding="utf-8"
+        )
+        episodes.sync_episodes(self.home, roots=roots)
+        conn = episodes.open_episodes_db(self.home)
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE episode_sources SET consolidated_turns=3, status='consolidated' WHERE session_id='agy:conv-partial'"
+                )
+        finally:
+            conn.close()
+
+        # Partial transcript_full.jsonl with only 1 turn arrives
+        (agy_dir / "transcript_full.jsonl").write_text(
+            json.dumps(compact_3[0], ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        episodes.sync_episodes(self.home, roots=roots)
+
+        still_3 = episodes.get_session_turns(self.home, "agy:conv-partial", last_n=5, auto_sync=False)
+        self.assertEqual(still_3["total_turns"], 3)
+        self.assertEqual(len(still_3["turns"]), 3)
+        conn = episodes.open_episodes_db(self.home)
+        try:
+            st_mid = conn.execute(
+                "SELECT consolidated_turns, status FROM episode_sources WHERE session_id='agy:conv-partial'"
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(st_mid["consolidated_turns"], 3)
+        self.assertEqual(st_mid["status"], "consolidated")
+
+        # Once transcript_full.jsonl catches up to all 3 turns, it migrates cleanly and keeps consolidated_turns=3
+        full_3 = [
+            compact_3[0],
+            {"type": "PLANNER_RESPONSE", "created_at": "2026-12-06T01:00:05Z", "content": "第一答（完整无损版）"},
+            compact_3[2],
+        ]
+        (agy_dir / "transcript_full.jsonl").write_text(
+            "\n".join(json.dumps(x, ensure_ascii=False) for x in full_3) + "\n", encoding="utf-8"
+        )
+        episodes.sync_episodes(self.home, roots=roots)
+        upgraded = episodes.get_session_turns(self.home, "agy:conv-partial", last_n=5, auto_sync=False)
+        self.assertEqual(upgraded["total_turns"], 3)
+        self.assertEqual(upgraded["turns"][1]["content"], "第一答（完整无损版）")
+        conn = episodes.open_episodes_db(self.home)
+        try:
+            st_done = conn.execute(
+                "SELECT file_path, consolidated_turns, status FROM episode_sources WHERE session_id='agy:conv-partial'"
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertTrue(st_done["file_path"].endswith("transcript_full.jsonl"))
+        self.assertEqual(st_done["consolidated_turns"], 3)
+        self.assertEqual(st_done["status"], "consolidated")
+
+        # Only compact advances after full was selected. Ordinary sync must notice the new turn.
+        with (agy_dir / "transcript.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "PLANNER_RESPONSE", "content": "第四轮"}) + "\n")
+        episodes.sync_episodes(self.home, roots=roots)
+        newest = episodes.get_session_turns(self.home, "agy:conv-partial", last_n=1, auto_sync=False)
+        self.assertEqual(newest["total_turns"], 4)
+        self.assertEqual(newest["turns"][0]["content"], "第四轮")
+        with patch.object(episodes, "parse_agy_transcript", side_effect=AssertionError("unchanged log reparsed")):
+            self.assertEqual(episodes.sync_episodes(self.home, roots=roots)["updated_sessions"], 0)
+
+        # 2. Clearing a Claude session file and syncing (--force or normal) must clear indexed turns
+        cl_file = self.claude_root / "proj-clr" / "sess-clr.jsonl"
+        cl_file.parent.mkdir(parents=True)
+        cl_file.write_text(
+            json.dumps(
+                {"type": "user", "timestamp": "2026-12-06T02:00:00Z", "message": {"content": "即将被清空的敏感临时对话"}},
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        episodes.sync_episodes(self.home, roots=roots)
+        self.assertEqual(episodes.get_session_turns(self.home, "claude:sess-clr", auto_sync=False)["total_turns"], 1)
+
+        cl_file.write_text("", encoding="utf-8")
+        episodes.sync_episodes(self.home, roots=roots, force=True)
+        cleared = episodes.get_session_turns(self.home, "claude:sess-clr", auto_sync=False)
+        self.assertEqual(cleared["total_turns"], 0)
+        self.assertEqual(cleared["turns"], [])
+        self.assertEqual(episodes.search_sessions(self.home, "即将被清空的敏感临时对话", auto_sync=False), [])
+
 
 if __name__ == "__main__":
     unittest.main()

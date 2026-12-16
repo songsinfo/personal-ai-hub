@@ -33,6 +33,8 @@ ITEM_CONTENT_MAX_CHARS = 300
 SEGMENT_GAP_SECONDS = 3600
 SEGMENT_CONTEXT_USER_LINES = 4
 MAX_SEGMENT_PROMPT_CHARS = 16000
+MAX_USER_TURN_PROMPT_CHARS = 2500
+MAX_ASSISTANT_TURN_PROMPT_CHARS = 1000
 MAX_SEGMENTS_PER_SESSION_RUN = 3
 RELEVANT_EXISTING_LIMIT = 15
 TOMBSTONE_LIMIT = 30
@@ -200,22 +202,45 @@ def _parse_future_expiry(raw: Any) -> str:
     return val if val > _today_str() else ""
 
 
+def _format_context_header(context_user_lines: list[str]) -> str:
+    if not context_user_lines:
+        return ""
+    ctx_lines = "\n".join(f"- {ln}" for ln in context_user_lines)
+    return f"[前序上下文（仅供消解指代，不要重复提取）]\n{ctx_lines}"
+
+
+def _format_turn_for_prompt(turn: dict[str, Any]) -> str:
+    tag = "USER" if turn["role"] == "user" else "ASSISTANT"
+    snippet = turn["content"].strip()
+    if tag == "USER" and len(snippet) > MAX_USER_TURN_PROMPT_CHARS:
+        snippet = snippet[:1800] + "\n...(省略中间长输入)...\n" + snippet[-500:]
+    elif tag == "ASSISTANT" and len(snippet) > MAX_ASSISTANT_TURN_PROMPT_CHARS:
+        snippet = snippet[:750] + "\n...(省略中间输出)...\n" + snippet[-200:]
+    return f"[{tag}]\n{snippet}"
+
+
 def split_turns_into_segments(
     turns: list[dict[str, Any]],
     *,
     gap_seconds: int = SEGMENT_GAP_SECONDS,
+    max_prompt_chars: int = MAX_SEGMENT_PROMPT_CHARS,
 ) -> list[dict[str, Any]]:
-    """Split a long session into segments separated by >=1h silence, keeping 4 prior user lines as context."""
+    """Split a session into segments separated by >=1h silence OR prompt char budget, keeping 4 prior user lines."""
     if not turns:
         return []
     segments: list[dict[str, Any]] = []
     cur: list[dict[str, Any]] = []
     prior_user_lines: list[str] = []
     prev_dt: datetime | None = None
+    cur_chars = 0
 
     for t in turns:
         dt = _parse_iso_ts(t.get("ts") or "")
-        if cur and prev_dt and dt and (dt - prev_dt).total_seconds() >= gap_seconds:
+        blk = _format_turn_for_prompt(t)
+        sep = 2 if cur_chars > 0 else 0
+        time_split = bool(cur and prev_dt and dt and (dt - prev_dt).total_seconds() >= gap_seconds)
+        budget_split = bool(cur and (cur_chars + sep + len(blk) > max_prompt_chars))
+        if time_split or budget_split:
             segments.append(
                 {
                     "context_user_lines": list(prior_user_lines[-SEGMENT_CONTEXT_USER_LINES:]),
@@ -225,7 +250,12 @@ def split_turns_into_segments(
             )
             prior_user_lines.extend(x["content"][:200] for x in cur if x["role"] == "user")
             cur = []
+            ctx_hdr = _format_context_header(prior_user_lines[-SEGMENT_CONTEXT_USER_LINES:])
+            cur_chars = len(ctx_hdr)
+            sep = 2 if cur_chars > 0 else 0
+
         cur.append(t)
+        cur_chars += sep + len(blk)
         if dt:
             prev_dt = dt
 
@@ -746,21 +776,11 @@ def _observe_topics(conn, session_id: str, topics: list[str]) -> int:
 
 def _format_segment_prompt(segment: dict[str, Any]) -> str:
     parts: list[str] = []
-    if segment["context_user_lines"]:
-        ctx_lines = "\n".join(f"- {ln}" for ln in segment["context_user_lines"])
-        parts.append(f"[前序上下文（仅供消解指代，不要重复提取）]\n{ctx_lines}")
-    total = 0
+    ctx_hdr = _format_context_header(segment["context_user_lines"])
+    if ctx_hdr:
+        parts.append(ctx_hdr)
     for t in segment["turns"]:
-        tag = "USER" if t["role"] == "user" else "ASSISTANT"
-        snippet = t["content"].strip()
-        if tag == "ASSISTANT" and len(snippet) > 1000:
-            snippet = snippet[:750] + "\n...(省略中间输出)...\n" + snippet[-200:]
-        blk = f"[{tag}]\n{snippet}"
-        if total + len(blk) > MAX_SEGMENT_PROMPT_CHARS and parts:
-            parts.append("...(当前片段超长截断)...")
-            break
-        parts.append(blk)
-        total += len(blk)
+        parts.append(_format_turn_for_prompt(t))
     return "\n\n".join(parts)
 
 
@@ -1045,19 +1065,19 @@ def consolidate_pending(
         ]
         if cfg.memory.exclude_dirs:
             to_exclude = [
-                r["file_path"] for r in all_pending if _is_excluded_cwd(r.get("cwd") or "", cfg.memory.exclude_dirs)
+                r["session_id"] for r in all_pending if _is_excluded_cwd(r.get("cwd") or "", cfg.memory.exclude_dirs)
             ]
             if to_exclude:
                 now = _now_iso()
                 with conn:
-                    for fp in to_exclude:
+                    for sid in to_exclude:
                         conn.execute(
-                            "UPDATE episode_sources SET status='excluded_dir', last_consolidated_at=? WHERE file_path=?",
-                            (now, fp),
+                            "UPDATE episode_sources SET status='excluded_dir', last_consolidated_at=? WHERE session_id=?",
+                            (now, sid),
                         )
                 excluded_marked = len(to_exclude)
                 excl_set = set(to_exclude)
-                all_pending = [r for r in all_pending if r["file_path"] not in excl_set]
+                all_pending = [r for r in all_pending if r["session_id"] not in excl_set]
         rows = all_pending
     finally:
         conn.close()
@@ -1130,8 +1150,8 @@ def consolidate_pending(
             try:
                 with conn:
                     conn.execute(
-                        "UPDATE episode_sources SET consolidated_turns=?, status=?, last_consolidated_at=? WHERE file_path=?",
-                        (new_cursor, new_status, _now_iso(), src_row["file_path"]),
+                        "UPDATE episode_sources SET consolidated_turns=?, status=?, last_consolidated_at=? WHERE session_id=?",
+                        (new_cursor, new_status, _now_iso(), src_row["session_id"]),
                     )
             finally:
                 conn.close()

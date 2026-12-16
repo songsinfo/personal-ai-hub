@@ -17,6 +17,9 @@ class SanitizeResult:
 _PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
 )
+_UNCLOSED_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$"
+)
 
 _SECRET_TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:sk-ant-[A-Za-z0-9_\-]{16,}|sk-[A-Za-z0-9_\-]{20,}|cr_[A-Za-z0-9_\-]{20,}|pah_[A-Za-z0-9_\-]{24,})\b"),
@@ -75,6 +78,8 @@ class PrivacyGatekeeper:
             return SanitizeResult(text="", redactions=0)
         count = 0
         out, n = _PRIVATE_KEY_RE.subn("[REDACTED_PRIVATE_KEY]", text)
+        count += n
+        out, n = _UNCLOSED_PRIVATE_KEY_RE.subn("[REDACTED_PRIVATE_KEY]", out)
         count += n
         for pat in _SECRET_TOKEN_PATTERNS:
             out, n = pat.subn("[REDACTED_SECRET]", out)

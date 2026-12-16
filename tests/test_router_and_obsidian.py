@@ -269,6 +269,7 @@ class RouterAndObsidianTests(unittest.TestCase):
                             "get_recent_sessions",
                             "search_memory",
                             "search_sessions",
+                            "get_session_turns",
                         },
                     )
                     self.assertNotIn("search_notion", tools)

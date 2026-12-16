@@ -277,6 +277,7 @@ class AccessMcpFlowbackTests(unittest.TestCase):
                     "search_memory",
                     "get_recent_sessions",
                     "search_sessions",
+                    "get_session_turns",
                     "list_sources",
                     "ask_agent",
                     "get_task_result",

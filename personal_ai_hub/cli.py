@@ -164,7 +164,8 @@ def parser():
 
     mem_cmd = sub.add_parser("memory", help="harvest, search, consolidate, and review cross-client memory")
     ms = mem_cmd.add_subparsers(dest="memory_command", required=True)
-    ms.add_parser("sync", help="incrementally index local Antigravity, Claude Code, and Codex sessions")
+    m_sync = ms.add_parser("sync", help="incrementally index local Antigravity, Claude Code, and Codex sessions")
+    m_sync.add_argument("--force", action="store_true", help="re-index all session files regardless of mtime/size")
     ms.add_parser("status", help="show harvested session stats, parse errors, and pending inferences")
     m_rec_sess = ms.add_parser("recent", help="show latest cross-client sessions without needing keywords")
     m_rec_sess.add_argument("--source", choices=("agy", "claude", "codex", "web", "hub"))
@@ -413,7 +414,7 @@ def dispatch(a, home):
         case "memory":
             match a.memory_command:
                 case "sync":
-                    return episodes.sync_episodes(home)
+                    return episodes.sync_episodes(home, force=a.force)
                 case "recent":
                     return {
                         "sessions": episodes.get_recent_sessions(
