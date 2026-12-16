@@ -190,6 +190,8 @@ def parser():
     m_rej.add_argument("id")
 
     sub.add_parser("serve-assistant", help="run stdio MCP exposing Obsidian, memory, and routed ask_agent")
+    review = sub.add_parser("serve-review", help="run the local peer code review MCP for one client")
+    review.add_argument("--client", choices=("codex", "antigravity"), required=True)
     logs_cmd = sub.add_parser("logs", help="inspect recent structured query and tool-call logs")
     logs_cmd.add_argument("--tail", type=int, default=25)
 
@@ -283,6 +285,10 @@ def read_body(a):
 
 def dispatch(a, home):
     match a.command:
+        case "serve-review":
+            from .code_review import build_server
+            build_server(home, a.client).run()
+            return None
         case "init":
             store.initialize(auth_policy.ensure_outside_repo(home))
             return {"home": str(home)}

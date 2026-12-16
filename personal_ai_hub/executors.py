@@ -93,7 +93,8 @@ def _run_cli(
         detail = stderr or stdout or f"exit code {proc.returncode}"
         raise RuntimeError(f"CLI failed ({proc.returncode}): {detail[:400]}")
     if not stdout:
-        raise RuntimeError("CLI returned empty output")
+        detail = f": {stderr[:400]}" if stderr else ""
+        raise RuntimeError(f"CLI returned empty output{detail}")
     return stdout
 
 
@@ -152,11 +153,13 @@ def run_antigravity(
     cwd: str | None = None,
     binary: str = "",
     model: str | None = None,
+    effort: str | None = None,
     timeout_sec: int = CLI_TIMEOUT_SECONDS,
+    env_overrides: dict[str, str] | None = None,
 ) -> str:
     """Invoke local agy.exe non-interactively in sandboxed plan mode."""
     exe = _resolve_binary(binary, ("agy.exe", "agy"))
-    env = dict(os.environ)
+    env = {**os.environ, **(env_overrides or {})}
     env.setdefault("NO_COLOR", "1")
     argv = [
         exe,
@@ -169,6 +172,8 @@ def run_antigravity(
     ]
     if model:
         argv.extend(["--model", model])
+    if effort:
+        argv.extend(["--effort", effort])
     # agy.exe --print takes the prompt as its flag value (not stdin).
     argv.append(f"--print={prompt}")
 
@@ -186,10 +191,11 @@ def run_codex(
     model: str | None = None,
     output_schema: dict[str, Any] | None = None,
     timeout_sec: int = CLI_TIMEOUT_SECONDS,
+    env_overrides: dict[str, str] | None = None,
 ) -> str:
     """Invoke OpenAI Codex CLI non-interactively in read-only sandbox using the user's ChatGPT/OpenAI auth."""
     exe = _resolve_binary(binary, ("codex.exe", "codex.cmd", "codex"))
-    env = dict(os.environ)
+    env = {**os.environ, **(env_overrides or {})}
     env.setdefault("NO_COLOR", "1")
     with tempfile.TemporaryDirectory(prefix="pah-codex-", ignore_cleanup_errors=True) as tmp:
         out_file = Path(tmp) / "last_message.txt"

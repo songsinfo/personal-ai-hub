@@ -21,6 +21,29 @@
 
 ## 个人助手 MCP
 
+### Codex 与 Antigravity 互评
+
+在两端各添加名为 `peer_code_review` 的本地 stdio MCP。命令使用安装了本项目的 Python 绝对路径，调用超时设为 300 秒。两端使用同一个 Hub 数据目录。
+
+| 发起端 | Python 参数 | 可调用工具 |
+| --- | --- | --- |
+| Codex | `-I -m personal_ai_hub serve-review --client codex` | `review_with_antigravity` |
+| Antigravity | `-I -m personal_ai_hub serve-review --client antigravity` | `review_with_codex` |
+
+只允许评审 Hub 的 `[sources.projects]` 中已登记的可信 Git 根目录。首次使用前，在同一 Hub 数据目录下登记项目，例如 `python -m personal_ai_hub config add-project my-project "D:\work\my-project"`。已有登记无需重复添加。`repo_path` 传该根目录的绝对路径，不接受其子目录或未单独登记的嵌套仓库。**只登记你信任且允许向模型服务发送代码的项目**：Git 采集在本机运行，早于 CLI 沙箱；会读取用户和系统 Git 配置以保持忽略规则及换行处理一致，并禁用仓库的文件系统监视器。
+
+可选参数为 `focus` 和 `model`。模型标识符最多 128 个字符，以 ASCII 字母或数字开头，其余字符限 ASCII 字母、数字及 `._:/@+-`；Hub 默认值同样校验。评审范围包括已暂存、未暂存和未跟踪的变更。执行器使用本机 CLI 的登录态，代码会交给所选 CLI 的模型服务。Codex 使用只读沙箱，Antigravity 使用沙箱和计划模式。原开发端负责核实、修改和发起复审。建议同一任务最多三轮。
+
+模型按本次 `model`、Hub 的 `providers.antigravity_model` 或 `providers.codex_model`、目标 CLI 自己的默认值依次选择。`model_requested` 为 null 表示由 CLI 选择。使用 `config provider --agy-model` 或 `--codex-model` 可更改对应的 Hub 默认值，这些设置也用于普通路由。
+
+以返回的 `verdict` 字段为准。工作区干净时直接返回 `NO_CHANGES`。评审端用 `[Blocker]` 标注需要修复的正确性问题（`NEEDS_FIX`），`[Nitpick]` 仅供参考，不阻止 `PASS`。结论无法解析、评审包未读完或必要上下文不可访问时应返回 `INCOMPLETE`。
+
+发现未解决的合并冲突、含 NUL 的文本差异，或变更中有 `.env`、`.env.*`、`credentials.json`、私钥等常见敏感文件名时，工具不发送评审包，直接返回 `INCOMPLETE`。文件名检查不能识别源码内的密钥，请在评审前自行检查。工具在采集前后和评审结束时比对 HEAD、索引变更和工作区文件内容；检测到变化时本轮结论无效，请重新评审。
+
+未跟踪项按 Git 列出顺序检查前 256 项，纳入的文件原始大小合计不超过 2 MiB。子模块（包括仅暂存的指针更新）、嵌套仓库等特殊条目或超限项不展开，工具在 `skipped` 中列出原因，继续评审其余变更，并强制返回 `INCOMPLETE`。可先整理工作区或将需要评审的大文件暂存，再发起复审。
+
+两端都从临时目录运行，不扩大沙箱权限。Codex 从标准输入接收评审包；Antigravity 的评审包超过 8000 字节时改从临时文件读取。单次 Git 命令超时为 15 秒，评审 CLI 超时为 180 秒。工具执行错误表示本轮没有取得评审结论。同一 Hub 同时执行一项互评；子进程标记和进程间锁共同阻止两个评审工具相互拉起。
+
 本机入口为 `serve-assistant`。HTTP 入口为 `/mcp/assistant`，需要令牌包含 `assistant`。签发 `--projects rag-demo,assistant` 后，**两个入口都能使用助手工具**。在项目入口，`search_context` 和 `get_session_brief` 仍由 URL 限定，附加的助手工具拥有自己的数据访问范围。
 
 | 工具 | 行为 |

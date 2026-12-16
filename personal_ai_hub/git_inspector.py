@@ -42,13 +42,16 @@ class GitSnapshot:
         return "\n".join(lines)
 
 
-def _git_output(repo: Path, args: list[str], timeout: float = 4.0) -> bytes:
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE"}
-    }
-    env["GIT_CONFIG_NOSYSTEM"] = "1"
+def _git_output(repo: Path, args: list[str], timeout: float = 4.0, *, trusted_config: bool = False) -> bytes:
+    allowed = {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE"}
+    if trusted_config:
+        # Registered review roots need the user's ignore and line-ending rules, but
+        # never inherit overrides that redirect Git to a different worktree/index.
+        allowed.update({"XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
+                        "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA"})
+    env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
+    if not trusted_config:
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
     return subprocess.run(
         ["git", *args], cwd=repo, env=env, stdin=subprocess.DEVNULL, capture_output=True, check=True,
