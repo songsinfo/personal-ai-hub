@@ -1,6 +1,6 @@
 # Personal AI Hub 核心能力规格
 
-状态：需求草案，尚未实现 · 2026-12-16 · [实施 Ticket](06-context-core-tickets.md)
+状态：开发验证中，逐项进度见实施 Ticket · 2026-12-16 · [实施 Ticket](06-context-core-tickets.md)
 
 ## 1. 目标和已确认边界
 

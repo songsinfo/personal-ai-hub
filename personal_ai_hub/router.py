@@ -12,7 +12,8 @@ import httpx
 
 from . import auth_policy, episodes, executors, memory_consolidator, obsidian_index, query_logger, store
 from .git_inspector import inspect_git_repo
-from .privacy import PrivacyGatekeeper, truncate_to_budget
+from .handoff import allocate
+from .privacy import PrivacyGatekeeper, estimate_tokens
 
 ROUTABLE_AGENTS = ("deepseek", "openai", "claude-code", "antigravity", "codex")
 ROUTABLE_MODES = ("chat", "repo_read", "repo_write")
@@ -293,20 +294,20 @@ def gather_context(
     repo_path = projects[project]["path"] if (project and project in projects) else ""
     query = (decision.get("context_query") or decision.get("question") or "").strip()
 
-    sections: list[str] = []
+    sections: dict[str, str] = {}
     obsidian_hits: list[dict[str, Any]] = []
     shared_hits: list[dict[str, Any]] = []
 
     if decision.get("need_memory", True):
         recall = memory_consolidator.recall_for_turn(home, query, project=project, cfg=cfg)
         if recall["prompt"]:
-            sections.append("<ai_memory>\n" + recall["prompt"] + "\n</ai_memory>")
+            sections["memory"] = "<ai_memory>\n" + recall["prompt"] + "\n</ai_memory>"
 
     if decision.get("need_obsidian") and cfg.sources.obsidian_dirs and query:
         obsidian_hits = obsidian_index.search_obsidian(home, cfg.sources.obsidian_dirs, query, limit=3)
         if obsidian_hits:
             lines = [f"- [{h['rel_path']}] {h['title']}: {h['excerpt']}" for h in obsidian_hits]
-            sections.append("【Obsidian 知识库片段】\n" + "\n".join(lines))
+            sections["obsidian"] = "【Obsidian 知识库片段】\n" + "\n".join(lines)
 
     if project and (home / "shared.sqlite3").is_file() and query:
         try:
@@ -315,25 +316,25 @@ def gather_context(
             shared_hits = []
         if shared_hits:
             lines = [f"- [{h['id'][:8]}] {h['title']}: {h['excerpt']}" for h in shared_hits]
-            sections.append(f"【项目已发布事实 ({project})】\n" + "\n".join(lines))
+            sections["published"] = f"【项目已发布事实 ({project})】\n" + "\n".join(lines)
 
     if repo_path:
         snap = inspect_git_repo(repo_path)
-        sections.append(f"【本地仓库状态 ({project})】\n{snap.format_compact()}")
+        sections["git"] = f"【本地仓库状态 ({project})】\n{snap.format_compact()}"
 
-    raw_context = "\n\n".join(sections)
-    if raw_context:
-        gatekeeper = PrivacyGatekeeper(
-            redact_home_path=cfg.privacy.redact_home_path,
-            global_aliases=cfg.privacy.global_aliases,
-        )
-        must_sanitize = cfg.router.strict_privacy or bool(decision.get("sensitive"))
-        sanitized = gatekeeper.sanitize(raw_context).text if must_sanitize else raw_context
-        capped = truncate_to_budget(sanitized, min(800, cfg.brief.max_total_tokens))
-    else:
-        capped = ""
-
+    gatekeeper = PrivacyGatekeeper(redact_home_path=cfg.privacy.redact_home_path,
+                                   global_aliases=cfg.privacy.global_aliases)
+    budget = min(800, cfg.brief.max_total_tokens)
+    code_task = bool(repo_path and (decision.get("mode") in ("repo_read", "repo_write")
+                                  or re.search(r"git|branch|commit|分支|代码|仓库|提交", query, re.I)))
+    order = ("git", "published", "memory", "obsidian") if code_task else ("memory", "obsidian", "published", "git")
+    candidates = [(k, gatekeeper.sanitize(sections[k]).text) for k in order if k in sections]
+    selected, omitted = allocate(candidates, budget)
+    capped = "\n\n".join(selected.values())
     summary = {
+        "budget": budget, "used_estimate": estimate_tokens(capped), "omitted": omitted,
+        "incomplete": bool(omitted or (code_task and "git" not in selected)),
+        "usage": {k: estimate_tokens(v) for k, v in selected.items()},
         "obsidian_hits": len(obsidian_hits),
         "obsidian_files": [h["rel_path"] for h in obsidian_hits],
         "shared_hits": len(shared_hits),

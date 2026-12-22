@@ -177,9 +177,14 @@ def _is_excluded_cwd(cwd: str, exclude_dirs: list[str]) -> bool:
 
 def _open_mem_db(home: Path):
     conn = episodes.open_episodes_db(home)
-    with conn:
+    try:
+        from . import revisions
         conn.executescript(MEMORY_ENGINE_SCHEMA)
-    return conn
+        revisions.install(conn)
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 def _parse_iso_ts(raw: str) -> datetime | None:
@@ -339,6 +344,7 @@ def absorb_obsidian_edits(home: Path, cfg: auth_policy.RuntimeConfig | None = No
     tombstoned = 0
     now = _now_iso()
     try:
+        pending_render = conn.execute("SELECT 1 FROM render_pending").fetchone()
         recorded = {
             r["filename"]: r["sha256"]
             for r in conn.execute("SELECT filename, sha256 FROM rendered_files")
@@ -351,6 +357,8 @@ def absorb_obsidian_edits(home: Path, cfg: auth_policy.RuntimeConfig | None = No
             if _sha256(disk_text) == recorded[filename]:
                 continue
 
+            if pending_render:
+                raise RuntimeError("Markdown changed during pending rebuild; reconcile local edits first")
             # File was modified externally in Obsidian! Save .bak safety snapshot first.
             bak = mem_dir / f"{fpath.stem}.manual-backup.md"
             bak.write_text(disk_text, encoding="utf-8")
@@ -429,7 +437,7 @@ def absorb_obsidian_edits(home: Path, cfg: auth_policy.RuntimeConfig | None = No
     finally:
         conn.close()
 
-    if imported or updated_manual or tombstoned:
+    if pending_render or imported or updated_manual or tombstoned:
         render_all_markdown(home, cfg)
     return {"imported": imported, "updated_manual": updated_manual, "tombstoned": tombstoned}
 
@@ -528,6 +536,7 @@ def render_all_markdown(home: Path, cfg: auth_policy.RuntimeConfig | None = None
         (mem_dir / "pending.md").write_text(pend_text, encoding="utf-8")
 
         with conn:
+            conn.execute("DELETE FROM render_pending")
             for fname, txt in (("USER.md", user_text), ("FACTS.md", facts_text)):
                 conn.execute(
                     "INSERT INTO rendered_files VALUES(?,?,?) ON CONFLICT(filename) DO UPDATE SET "
@@ -689,6 +698,8 @@ def search_memory_items(home: Path, query: str, *, limit: int = 10) -> list[dict
 
 
 def read_core_memory(home: Path, cfg: auth_policy.RuntimeConfig | None = None) -> dict[str, Any]:
+    from .lifecycle import check_generated_reads
+    check_generated_reads(home)
     cfg = cfg or auth_policy.load_runtime_config(home, include_env=True)
     absorb_obsidian_edits(home, cfg)
     mem_dir = auth_policy.resolve_memory_output_dir(cfg)
@@ -724,6 +735,9 @@ def _observe_topics(conn, session_id: str, topics: list[str]) -> int:
             if len(nt) < 2 or nt in seen_in_session or _has_prompt_injection(t):
                 continue
             seen_in_session.add(nt)
+            new_link = conn.execute("INSERT OR IGNORE INTO topic_evidence VALUES(?,?)", (nt, session_id))
+            if not new_link.rowcount:
+                continue
             row = conn.execute("SELECT * FROM memory_topics WHERE norm_topic=?", (nt,)).fetchone()
             if row is None:
                 conn.execute(
@@ -767,6 +781,9 @@ def _observe_topics(conn, session_id: str, topics: list[str]) -> int:
                         ),
                     )
                     promoted += 1
+            if promoted_id:
+                conn.execute("""INSERT OR IGNORE INTO memory_evidence SELECT ?,session,-1,'topic'
+                                FROM topic_evidence WHERE topic=?""", (promoted_id, nt))
             conn.execute(
                 "UPDATE memory_topics SET hits=?, last_session_id=?, promoted_item_id=?, last_seen_at=? WHERE norm_topic=?",
                 (new_hits, session_id, promoted_id, now, nt),
@@ -794,7 +811,7 @@ def _append_session_summary(
     project: str | None,
     bullets: list[str],
     carryover: list[str],
-) -> None:
+) -> str:
     sessions_dir = mem_dir / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
     month = date_str[:7] if len(date_str) >= 7 else datetime.now().strftime("%Y-%m")
@@ -817,8 +834,10 @@ def _append_session_summary(
             if c.strip():
                 entry_lines.append(f"- [ ] {c.strip()}")
     entry_lines.append("")
+    entry = "\n".join(entry_lines) + "\n"
     with target.open("a", encoding="utf-8") as f:
-        f.write("\n".join(entry_lines) + "\n")
+        f.write(entry)
+    return _sha256(entry)
 
 
 def extract_segment(
@@ -908,6 +927,11 @@ def extract_segment(
     pending_added = 0
     topics_promoted = 0
     try:
+        from .lifecycle import marker
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM retired_sources WHERE marker=?",
+                        (marker(session_row["session_id"]),)).fetchone():
+            raise ValueError("source no longer available")
         topics_promoted = _observe_topics(conn, session_row["session_id"], parsed.get("topics") or [])
         if not parsed.get("worth_saving"):
             return {
@@ -926,8 +950,13 @@ def extract_segment(
         bullets = [str(x).strip() for x in (parsed.get("summary_bullets") or []) if str(x).strip()]
         carryover = [str(x).strip() for x in (parsed.get("carryover") or []) if str(x).strip()]
 
+        # Topic accounting commits separately. Recheck under a write lock before publishing derived text.
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM retired_sources WHERE marker=?",
+                        (marker(session_row["session_id"]),)).fetchone():
+            raise ValueError("source no longer available")
         if bullets:
-            _append_session_summary(
+            digest = _append_session_summary(
                 mem_dir,
                 session_id=session_row["session_id"],
                 kind=session_row["kind"],
@@ -939,6 +968,9 @@ def extract_segment(
             )
 
         with conn:
+            if bullets:
+                conn.execute("INSERT OR IGNORE INTO summary_evidence VALUES(?,?,?)",
+                             (session_row["session_id"], date_str[:7], digest))
             active_norms = {
                 r["norm_content"]
                 for r in conn.execute("SELECT norm_content FROM memory_items WHERE status IN ('active','pending')")
@@ -981,7 +1013,16 @@ def extract_segment(
 
                 if not content or _has_prompt_injection(content) or norm_c in tombstone_norms:
                     continue
+                evidence = [(session_row["session_id"], t.get("turn_index", -1), "quote")
+                            for t in turns if t["role"] == "user" and not effective_inferred
+                            and verify_quote_in_user_turns(quote, [t["content"]])]
+                if not evidence:
+                    evidence = [(session_row["session_id"], -1, "inference" if effective_inferred else "segment")]
                 if norm_c in active_norms:
+                    conn.executemany("""INSERT OR IGNORE INTO memory_evidence
+                        SELECT id,?,?,? FROM memory_items WHERE norm_content=? AND project=?
+                        AND origin!='manual' AND status IN ('active','pending')""",
+                                     [(*e, norm_c, proj_str) for e in evidence])
                     continue
 
                 new_id = uuid4().hex[:8]
@@ -1020,6 +1061,8 @@ def extract_segment(
                         now,
                     ),
                 )
+                conn.executemany("INSERT OR IGNORE INTO memory_evidence VALUES(?,?,?,?)",
+                                 [(new_id, *e) for e in evidence])
                 active_norms.add(norm_c)
                 if status == "active":
                     active_changed += 1
@@ -1233,11 +1276,12 @@ def review_inference(home: Path, item_id: str, *, approve: bool, approve_all: bo
                 raise ValueError(f"pending inference '{item_id}' not found")
             rows = [dict(row)]
 
+        conn.create_function("revision_actor", 0, lambda: "approval" if approve else "rejection")
         new_status = "active" if approve else "rejected"
         with conn:
             for r in rows:
                 conn.execute(
-                    "UPDATE memory_items SET status=?, origin=?, updated_at=? WHERE id=?",
+                    "UPDATE memory_items SET status=?, origin=?, updated_at=? WHERE id=? AND status='pending'",
                     (new_status, "manual" if approve else "extracted", now, r["id"]),
                 )
     finally:

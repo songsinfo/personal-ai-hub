@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import collections
+import hashlib
+import hmac
 import json
+import os
 import re
 import sqlite3
+from collections.abc import Callable, Iterator
+from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -17,7 +23,7 @@ MAX_TURN_CHARS = 250_000
 LEGACY_MAX_TURN_CHARS = 8000
 SANITIZE_LOOKAHEAD_CHARS = 16_384
 PARSER_VERSION = 3
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DEFAULT_TURN_READ_CHARS = 12_000
 MAX_TURN_READ_CHARS = 32_000
 
@@ -40,6 +46,17 @@ _CODEX_INJECTED_PREFIXES = (
 )
 
 EPISODES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS index_state (
+    id INTEGER PRIMARY KEY, generation INTEGER DEFAULT 0, cursor_key BLOB DEFAULT (randomblob(32)), indexed_at TEXT, warnings TEXT DEFAULT '[]'
+);
+INSERT OR IGNORE INTO index_state(id) VALUES(1);
+CREATE TABLE IF NOT EXISTS read_cursors (
+    path TEXT PRIMARY KEY, stamp TEXT NOT NULL, offset INTEGER NOT NULL,
+    digest TEXT NOT NULL, session_id TEXT NOT NULL, version INTEGER NOT NULL, has_fallback INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS read_failures (
+    path TEXT PRIMARY KEY, stamp TEXT NOT NULL, failures INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS episode_sources (
     file_path TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
@@ -70,6 +87,15 @@ CREATE TABLE IF NOT EXISTS turns (
     raw_chars INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id, turn_index);
+CREATE TRIGGER IF NOT EXISTS source_inserted AFTER INSERT ON episode_sources BEGIN
+    UPDATE index_state SET generation=generation+1 WHERE id=1;
+END;
+CREATE TRIGGER IF NOT EXISTS source_updated AFTER UPDATE ON episode_sources BEGIN
+    UPDATE index_state SET generation=generation+1 WHERE id=1;
+END;
+CREATE TRIGGER IF NOT EXISTS source_deleted AFTER DELETE ON episode_sources BEGIN
+    UPDATE index_state SET generation=generation+1 WHERE id=1;
+END;
 CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
     content, tokenize='trigram'
 );
@@ -93,18 +119,28 @@ def open_episodes_db(home: Path) -> sqlite3.Connection:
     db_path = home / "episodes.sqlite3"
     conn = sqlite3.connect(str(db_path), timeout=store.BUSY_TIMEOUT_SECONDS)
     conn.row_factory = sqlite3.Row
+    try:
+        _upgrade_episodes_db(conn)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _upgrade_episodes_db(conn: sqlite3.Connection) -> None:
     cur_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
     if cur_ver >= SCHEMA_VERSION:
-        return conn
+        return
 
     with conn:
         mode = "wal" if store.supports_safe_wal(sqlite3.sqlite_version_info) else "delete"
         conn.execute(f"PRAGMA journal_mode={mode}")
         # executescript commits an existing transaction, so acquire the write lock inside the script.
-        conn.executescript("BEGIN IMMEDIATE;\n" + EPISODES_SCHEMA)
+        from . import lifecycle
+        conn.executescript("BEGIN IMMEDIATE;\n" + EPISODES_SCHEMA + lifecycle.SCHEMA)
         cur_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
         if cur_ver >= SCHEMA_VERSION:
-            return conn
+            return
         src_cols = {r[1] for r in conn.execute("PRAGMA table_info(episode_sources)")}
         if "parser_version" not in src_cols:
             conn.execute("ALTER TABLE episode_sources ADD COLUMN parser_version INTEGER NOT NULL DEFAULT 1")
@@ -130,7 +166,6 @@ def open_episodes_db(home: Path) -> sqlite3.Connection:
                 (LEGACY_MAX_TURN_CHARS, LEGACY_MAX_TURN_CHARS),
             )
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-    return conn
 
 
 def _resolve_storage_meta(stored_chars: int, raw_chars_val: int | None) -> tuple[int | None, bool]:
@@ -234,12 +269,14 @@ def parse_agy_transcript(path: Path, gatekeeper: PrivacyGatekeeper) -> tuple[str
     return session_id, cwd, turns, errors, False
 
 
-def parse_claude_session(path: Path, gatekeeper: PrivacyGatekeeper) -> tuple[str, str, list[dict[str, Any]], int, bool]:
+def parse_claude_session(path: Path, gatekeeper: PrivacyGatekeeper, *, offset: int = 0) -> tuple[str, str, list[dict[str, Any]], int, bool]:
     session_id = f"claude:{path.stem}"
     cwd = ""
     turns: list[dict[str, Any]] = []
     errors = 0
-    with path.open("r", encoding="utf-8", errors="replace") as f:
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        f = (line.decode("utf-8", errors="replace") for line in stream if line.endswith(b"\n"))
         for line in f:
             line = line.strip()
             if not line:
@@ -275,12 +312,14 @@ def parse_claude_session(path: Path, gatekeeper: PrivacyGatekeeper) -> tuple[str
     return session_id, cwd, turns, errors, False
 
 
-def parse_codex_session(path: Path, gatekeeper: PrivacyGatekeeper) -> tuple[str, str, list[dict[str, Any]], int, bool]:
+def parse_codex_session(path: Path, gatekeeper: PrivacyGatekeeper, *, offset: int = 0) -> tuple[str, str, list[dict[str, Any]], int, bool]:
     session_id = f"codex:{path.stem}"
     cwd = ""
     turns: list[dict[str, Any]] = []
     errors = 0
-    with path.open("r", encoding="utf-8", errors="replace") as f:
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        f = (line.decode("utf-8", errors="replace") for line in stream if line.endswith(b"\n"))
         for idx, line in enumerate(f):
             line = line.strip()
             if not line:
@@ -293,7 +332,7 @@ def parse_codex_session(path: Path, gatekeeper: PrivacyGatekeeper) -> tuple[str,
             if not isinstance(obj, dict):
                 continue
             payload = obj.get("payload")
-            if idx == 0 and obj.get("type") == "session_meta" and isinstance(payload, dict):
+            if not offset and idx == 0 and obj.get("type") == "session_meta" and isinstance(payload, dict):
                 if isinstance(payload.get("id"), str) and payload["id"]:
                     session_id = f"codex:{payload['id']}"
                 if isinstance(payload.get("cwd"), str):
@@ -335,68 +374,178 @@ def discover_default_log_roots(user_home: Path | None = None) -> dict[str, Path]
     }
 
 
-def _iter_source_files(roots: dict[str, Path]) -> list[tuple[str, Path]]:
-    found: list[tuple[str, Path]] = []
-    agy_root = roots.get("agy")
-    if agy_root and agy_root.is_dir():
-        for brain_dir in agy_root.iterdir():
-            if not brain_dir.is_dir():
-                continue
-            logs_dir = brain_dir / ".system_generated" / "logs"
-            full_p = logs_dir / "transcript_full.jsonl"
-            compact_p = logs_dir / "transcript.jsonl"
-            try:
-                full_nonempty = full_p.is_file() and full_p.stat().st_size > 0
-            except OSError:
-                full_nonempty = False
-            if full_nonempty:
-                found.append(("agy", full_p))
-            elif compact_p.is_file():
-                found.append(("agy", compact_p))
-    claude_root = roots.get("claude")
-    if claude_root and claude_root.is_dir():
-        for p in claude_root.rglob("*.jsonl"):
-            if p.is_file():
-                found.append(("claude", p))
-    codex_root = roots.get("codex")
-    if codex_root and codex_root.is_dir():
-        for p in codex_root.rglob("*.jsonl"):
-            if p.is_file():
-                found.append(("codex", p))
-    return found
+@dataclass(frozen=True)
+class SessionAdapter:
+    kind: str
+    discover: Callable[[Path], Iterator[Path]]
+    parse: Callable[[Path, PrivacyGatekeeper], tuple[str, str, list[dict[str, Any]], int, bool]]
+    resumable: bool
+    version: int = PARSER_VERSION
 
 
-def sync_episodes(
+def _json_logs(root: Path) -> Iterator[Path]:
+    def fail(error):
+        raise error
+
+    for folder, _, files in os.walk(root, onerror=fail):
+        for name in files:
+            if name.lower().endswith(".jsonl"):
+                yield Path(folder) / name
+
+
+def _agy_logs(root: Path) -> Iterator[Path]:
+    for brain in root.iterdir():
+        logs = brain / ".system_generated" / "logs"
+        full = logs / "transcript_full.jsonl"
+        compact = logs / "transcript.jsonl"
+        try:
+            if full.is_file() and full.stat().st_size:
+                yield full
+            elif compact.is_file():
+                yield compact
+        except OSError:
+            continue
+
+
+def session_adapters() -> tuple[SessionAdapter, ...]:
+    return (
+        SessionAdapter("agy", _agy_logs, parse_agy_transcript, False),
+        SessionAdapter("claude", _json_logs, parse_claude_session, True),
+        SessionAdapter("codex", _json_logs, parse_codex_session, True),
+    )
+
+
+def _iter_source_files(roots: dict[str, Path], warnings: list[str]) -> Iterator[tuple[SessionAdapter, Path]]:
+    for adapter in session_adapters():
+        root = roots.get(adapter.kind)
+        try:
+            if root and not root.is_dir():
+                warnings.append(f"{adapter.kind}: unavailable")
+            elif root:
+                for path in adapter.discover(root):
+                    yield adapter, path
+        except OSError:
+            warnings.append(f"{adapter.kind}: discovery failed")
+
+
+def _stamp(st: os.stat_result) -> str:
+    return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+
+
+def _read_boundary(path: Path, cursor: dict | None, st: os.stat_result):
+    # A boundary sample cannot rule out edits in the middle of an earlier record.
+    digest = hashlib.sha256()
+    offset = 0
+    checked = 0
+    with path.open("rb") as stream:
+        if cursor and st.st_ino and cursor["stamp"].split(":")[:2] == _stamp(st).split(":")[:2]:
+            remaining = cursor["offset"]
+            while remaining:
+                chunk = stream.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    break
+                digest.update(chunk)
+                checked += len(chunk)
+                remaining -= len(chunk)
+            if not remaining and digest.hexdigest() == cursor["digest"]:
+                offset = checked
+            else:
+                digest = hashlib.sha256()
+                stream.seek(0)
+        boundary = offset
+        for line in stream:
+            if line.endswith(b"\n"):
+                digest.update(line)
+                boundary += len(line)
+    return offset, boundary, digest.hexdigest(), checked
+
+
+def index_status(home: Path) -> dict[str, Any]:
+    with closing(open_episodes_db(home)) as db:
+        state = dict(db.execute("SELECT generation, indexed_at, warnings FROM index_state WHERE id=1").fetchone())
+    state["warnings"] = json.loads(state["warnings"])
+    state["freshness"] = "uninitialized"
+    if state["indexed_at"]:
+        age = datetime.now(timezone.utc) - datetime.fromisoformat(state["indexed_at"])
+        state["freshness"] = "stale" if age.total_seconds() > 60 else "recent"
+        if state["warnings"]:
+            state["freshness"] = "partial"
+    return state
+
+
+def ensure_index(home: Path, *, fresh: bool = False) -> dict[str, Any]:
+    state = index_status(home)
+    if not fresh and state["indexed_at"]:
+        age = datetime.now(timezone.utc) - datetime.fromisoformat(state["indexed_at"])
+        if age.total_seconds() <= 60:
+            return state
+    result = sync_episodes(home)
+    return {k: result[k] for k in state}
+
+
+def sync_episodes(home: Path, *, roots: dict[str, Path] | None = None, force: bool = False,
+                  confirmed_missing: str | None = None) -> dict[str, Any]:
+    previous = index_status(home)
+    # Keep the refresh lock separate so indexed reads and consolidation can continue.
+    with closing(sqlite3.connect(home / "refresh.sqlite3", timeout=5)) as lock:
+        try:
+            lock.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+                raise
+            previous["warnings"].append("refresh busy")
+            previous["freshness"] = "stale" if previous["indexed_at"] else "uninitialized"
+            return {**get_episode_stats(home), **previous, "updated_sessions": 0, "scanned_files": 0,
+                    "new_parse_errors": 0, "skipped_subagents": 0}
+        current = index_status(home)
+        if previous["indexed_at"] != current["indexed_at"] and roots is None and not force and not confirmed_missing:
+            return {**get_episode_stats(home), **current, "updated_sessions": 0, "scanned_files": 0,
+                    "new_parse_errors": 0, "skipped_subagents": 0}
+        from . import lifecycle
+        if roots is None:
+            roots = discover_default_log_roots()
+        result = _sync_episodes(home, roots=roots, force=force)
+        result["unchecked"] = lifecycle.reconcile(home, roots, result["warnings"], confirmed_missing)
+        result.update(get_episode_stats(home))
+        with closing(open_episodes_db(home)) as db, db:
+            db.execute("UPDATE index_state SET indexed_at=?, warnings=? WHERE id=1",
+                       (datetime.now(timezone.utc).isoformat(), json.dumps(result["warnings"])))
+        return {**result, **index_status(home)}
+
+
+def _sync_episodes(
     home: Path,
     *,
     roots: dict[str, Path] | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
     """Incrementally harvest local Antigravity, Claude Code, and Codex logs into episodes.sqlite3."""
+    from . import lifecycle
     eff_roots = roots if roots is not None else discover_default_log_roots()
     # Always strip API keys / bearer tokens from harvested logs before indexing or summarizing.
     gatekeeper = PrivacyGatekeeper(redact_home_path=False)
-    parsers = {
-        "agy": parse_agy_transcript,
-        "claude": parse_claude_session,
-        "codex": parse_codex_session,
-    }
 
-    conn = open_episodes_db(home)
+    from .memory_consolidator import _open_mem_db
+    conn = _open_mem_db(home)
     scanned = 0
     updated_sessions = 0
     skipped_subagents = 0
     total_parse_errors = 0
+    checked_bytes = parsed_bytes = 0
+    warnings = []
     try:
+        cursors = {r["path"]: dict(r) for r in conn.execute("SELECT * FROM read_cursors")}
         existing_rows = [dict(r) for r in conn.execute("SELECT * FROM episode_sources")]
         by_path = {r["file_path"]: r for r in existing_rows}
         by_session = {r["session_id"]: r for r in existing_rows}
-        for kind, fp in _iter_source_files(eff_roots):
+        for adapter, fp in _iter_source_files(eff_roots, warnings):
+            kind = adapter.kind
             scanned += 1
-            pstr = str(fp.resolve())
             try:
+                pstr = str(fp.resolve())
                 st = fp.stat()
             except OSError:
+                warnings.append(f"{kind}: stat failed")
                 continue
             prev_by_path = by_path.get(pstr)
             pair_stamp = ""
@@ -408,14 +557,27 @@ def sync_episodes(
                 except FileNotFoundError:
                     pass
                 except OSError:
+                    warnings.append("agy: compact stat failed")
                     continue
                 if compact_stat is not None:
                     pair_stamp = f"{st.st_mtime_ns}:{st.st_size}:{compact_stat.st_mtime_ns}:{compact_stat.st_size}"
                     prev_by_path = prev_by_path or by_path.get(str(compact_fallback.resolve()))
+            stamp = _stamp(st)
+            old_cursor = cursors.get(pstr)
+            valid = (old_cursor and prev_by_path and old_cursor["version"] == adapter.version
+                     and old_cursor["session_id"] == prev_by_path["session_id"]
+                     and prev_by_path["parser_version"] == adapter.version)
+            failure = conn.execute("SELECT failures FROM read_failures WHERE path=? AND stamp=?",
+                                   (pstr, stamp + pair_stamp)).fetchone()
+            if not force and failure and failure[0] >= 3:
+                warnings.append(f"{kind}: repeated read failure")
+                continue
             if (
                 not force
+                and not failure
+                and (not adapter.resumable or (valid and old_cursor["stamp"] == stamp))
                 and prev_by_path is not None
-                and int(prev_by_path.get("parser_version", 1)) == PARSER_VERSION
+                and int(prev_by_path.get("parser_version", 1)) == adapter.version
                 and prev_by_path["agy_pair_stamp"] == pair_stamp
                 and (pair_stamp or (prev_by_path["mtime_ns"] == st.st_mtime_ns and prev_by_path["size"] == st.st_size))
             ):
@@ -423,30 +585,73 @@ def sync_episodes(
                     skipped_subagents += 1
                 continue
 
-            parser_fn = parsers[kind]
+            parser_fn = adapter.parse
+            offset = base = 0
             try:
-                session_id, cwd, turns, parse_errors, is_subagent = parser_fn(fp, gatekeeper)
+                if adapter.resumable:
+                    candidate = old_cursor if (valid and not force and not old_cursor["has_fallback"]
+                                               and not prev_by_path["skipped_subagent"]) else None
+                    offset, boundary, digest, checked = _read_boundary(fp, candidate, st)
+                    checked_bytes += checked
+                parsed_bytes += st.st_size - offset
+                if offset:
+                    _, cwd, turns, parse_errors, is_subagent = parser_fn(fp, gatekeeper, offset=offset)
+                    session_id = prev_by_path["session_id"]
+                    cwd = prev_by_path["cwd"] or cwd
+                    base = prev_by_path["turn_count"]
+                    parse_errors += prev_by_path["parse_errors"]
+                else:
+                    session_id, cwd, turns, parse_errors, is_subagent = parser_fn(fp, gatekeeper)
+                if _stamp(fp.stat()) != stamp:
+                    warnings.append(f"{kind}: changed during read")
+                    continue
             except OSError:
+                with conn:
+                    conn.execute("""INSERT INTO read_failures VALUES(?,?,1) ON CONFLICT(path) DO UPDATE SET
+                        failures=CASE WHEN stamp=excluded.stamp THEN failures+1 ELSE 1 END, stamp=excluded.stamp""",
+                        (pstr, stamp + pair_stamp))
+                warnings.append(f"{kind}: read failure")
                 continue
             if compact_stat is not None:
                 try:
+                    parsed_bytes += compact_stat.st_size
                     compact_result = parser_fn(compact_fallback, gatekeeper)
                 except OSError:
+                    warnings.append("agy: compact read failed")
                     continue
                 if len(compact_result[2]) > len(turns):
                     pstr = str(compact_fallback.resolve())
                     st = compact_stat
                     session_id, cwd, turns, parse_errors, is_subagent = compact_result
-            total_parse_errors += parse_errors
+            total_parse_errors += parse_errors - (prev_by_path["parse_errors"] if offset else 0)
+            count = base + len(turns)
 
             fallback_ts = _iso_from_mtime(st.st_mtime_ns)
             first_ts = next((t["ts"] for t in turns if t["ts"]), fallback_ts)
             last_ts = next((t["ts"] for t in reversed(turns) if t["ts"]), fallback_ts)
 
+            if base:
+                first_ts = prev_by_path["first_ts"]
+                if not turns:
+                    last_ts = prev_by_path["last_ts"]
+
             if conn.in_transaction:
                 conn.commit()
             conn.execute("BEGIN IMMEDIATE")
             try:
+                if adapter.resumable:
+                    live = conn.execute("SELECT * FROM read_cursors WHERE path=?", (pstr,)).fetchone()
+                    try:
+                        current_stamp = _stamp(fp.stat())
+                    except OSError:
+                        current_stamp = None
+                    if (dict(live) if live else None) != old_cursor or current_stamp != stamp:
+                        conn.rollback()
+                        warnings.append(f"{kind}: concurrent change")
+                        continue
+                if conn.execute("SELECT 1 FROM retired_sources WHERE marker=?", (lifecycle.marker(session_id),)).fetchone():
+                    conn.rollback()
+                    continue
                 live_rows = [
                     dict(r)
                     for r in conn.execute(
@@ -454,6 +659,9 @@ def sync_episodes(
                         (session_id, pstr),
                     )
                 ]
+                if any(r["file_path"].startswith("archive://") for r in live_rows):
+                    conn.rollback()
+                    continue
                 # Match by session_id first inside the write lock so concurrent consolidation cursors
                 # are never rolled back and path migrations avoid UNIQUE(session_id) collisions.
                 live_prev = next((r for r in live_rows if r["session_id"] == session_id), None) or (
@@ -465,37 +673,54 @@ def sync_episodes(
                     not is_subagent
                     and live_prev
                     and live_prev["file_path"] != pstr
-                    and len(turns) < int(live_prev["turn_count"])
+                    and count < int(live_prev["turn_count"])
                     and Path(live_prev["file_path"]).is_file()
                 ):
                     conn.rollback()
                     continue
 
-                prev_consolidated = min(int(live_prev["consolidated_turns"]), len(turns)) if live_prev else 0
+                for old in live_rows:
+                    if old["session_id"] != session_id:
+                        lifecycle.quarantine(conn, old, datetime.now(timezone.utc).timestamp())
+                if live_prev and live_prev["session_id"] != session_id:
+                    live_prev = None
+                prev_consolidated = min(int(live_prev["consolidated_turns"]), count) if live_prev else 0
+                # Switching AGY from compact to full expands previously summarized turns.
+                if (prev_consolidated and not offset and live_prev["parser_version"] == adapter.version
+                        and live_prev["file_path"] == pstr):
+                    previous = conn.execute("SELECT turn_index, role, content FROM turns WHERE session_id=? AND turn_index<? ORDER BY turn_index",
+                                            (session_id, prev_consolidated))
+                    for idx, role, content in previous:
+                        if (role, content) != (turns[idx]["role"], turns[idx]["content"]):
+                            prev_consolidated = idx
+                            break
                 if is_subagent:
                     skipped_subagents += 1
                     new_status = "subagent_skipped"
-                elif not turns:
+                elif not count:
                     new_status = "empty"
                 elif live_prev and live_prev["status"] == "excluded_dir":
                     new_status = "excluded_dir"
-                elif len(turns) > prev_consolidated:
+                elif count > prev_consolidated:
                     new_status = "pending"
                 else:
                     new_status = live_prev["status"] if live_prev else "pending"
                 last_cons_at = live_prev["last_consolidated_at"] if live_prev else ""
-                if not cwd and live_prev and live_prev.get("cwd"):
+                if not cwd and live_prev and live_prev.get("cwd") and (offset or kind == "agy"):
                     cwd = live_prev["cwd"]
 
                 conn.execute(
                     "DELETE FROM episode_sources WHERE (session_id=? AND file_path!=?) OR (file_path=? AND session_id!=?)",
                     (session_id, pstr, pstr, session_id),
                 )
-                conn.execute(
-                    "DELETE FROM turns WHERE session_id=?",
-                    (session_id,),
-                )
-                for idx, t in enumerate(turns):
+                if not offset:
+                    conn.execute("DELETE FROM turns WHERE session_id=?", (session_id,))
+                conn.execute("DELETE FROM read_failures WHERE path=?", (pstr,))
+                if adapter.resumable:
+                    conn.execute("INSERT OR REPLACE INTO read_cursors VALUES(?,?,?,?,?,?,?)",
+                                 (pstr, stamp, boundary, digest, session_id, adapter.version,
+                                  int(any(not t["ts"] for t in turns))))
+                for idx, t in enumerate(turns, base):
                     tid = f"{session_id}:{idx}"
                     raw_chars = int(t.get("raw_chars") or len(t["content"]))
                     conn.execute(
@@ -535,13 +760,13 @@ def sync_episodes(
                         last_ts,
                         st.st_mtime_ns,
                         st.st_size,
-                        len(turns),
+                        count,
                         parse_errors,
                         int(is_subagent),
                         prev_consolidated,
                         new_status,
                         last_cons_at,
-                        PARSER_VERSION,
+                        adapter.version,
                         pair_stamp,
                     ),
                 )
@@ -559,13 +784,13 @@ def sync_episodes(
                 "last_ts": last_ts,
                 "mtime_ns": st.st_mtime_ns,
                 "size": st.st_size,
-                "turn_count": len(turns),
+                "turn_count": count,
                 "parse_errors": parse_errors,
                 "skipped_subagent": int(is_subagent),
                 "consolidated_turns": prev_consolidated,
                 "status": new_status,
                 "last_consolidated_at": last_cons_at,
-                "parser_version": PARSER_VERSION,
+                "parser_version": adapter.version,
                 "agy_pair_stamp": pair_stamp,
             }
             if live_prev and live_prev["file_path"] != pstr:
@@ -579,6 +804,9 @@ def sync_episodes(
         conn.close()
 
     return {
+        "parser_input_bytes": parsed_bytes,
+        "prefix_check_bytes": checked_bytes,
+        "warnings": warnings,
         "scanned_files": scanned,
         "updated_sessions": updated_sessions,
         "skipped_subagents": skipped_subagents,
@@ -749,28 +977,92 @@ def record_routed_episode(
     return session_id
 
 
+def project_matcher(home, project):
+    projects = auth_policy.load_runtime_config(home, include_env=False).sources.projects
+    if project not in projects:
+        raise ValueError("unknown project")
+    roots = sorted(((Path(p).resolve(), key) for key, p in projects.items()),
+                   key=lambda pair: len(pair[0].parts), reverse=True)
+
+    def belongs(kind, cwd, session_id):
+        if kind in ("web", "hub"):
+            return session_id.split(":", 2)[-1] == project
+        if kind not in ("codex", "claude") or not cwd or not Path(cwd).is_absolute():
+            return False
+        try:
+            path = Path(cwd).resolve()
+        except (OSError, RuntimeError, ValueError):
+            return False
+        return next((key for root, key in roots if path.is_relative_to(root)), None) == project
+
+    return belongs
+
+
+def search_page(home: Path, query: str, *, cursor: str | None = None, fresh: bool = False,
+                limit: int = 5, **filters) -> dict[str, Any]:
+    state = ensure_index(home, fresh=fresh)
+    with closing(open_episodes_db(home)) as db:
+        key = db.execute("SELECT cursor_key FROM index_state WHERE id=1").fetchone()[0]
+    project = filters.get("project")
+    projects = auth_policy.load_runtime_config(home, include_env=False).sources.projects if project else {}
+    binding = json.dumps(["owner", state["generation"], query, filters, projects], sort_keys=True).encode()
+
+    def signed(position):
+        return f"{position}." + hmac.digest(key, binding + str(position).encode(), "sha256").hex()
+
+    offset = 0
+    if cursor is not None:
+        prefix = cursor.partition(".")[0]
+        if not (cursor.isascii() and prefix.isdecimal() and len(prefix) < 16
+                and hmac.compare_digest(cursor, signed(int(prefix)))):
+            raise ValueError("invalid or stale cursor; restart search")
+        offset = int(prefix)
+    limit = max(1, min(limit, 10))
+    matches = search_sessions(home, query, limit=limit, _page_offset=offset, **filters)
+    if index_status(home)["generation"] != state["generation"]:
+        raise ValueError("index changed; restart search")
+    token = signed(offset + limit) if len(matches) > limit else None
+    return {**state, "matches": matches[:limit], "next_cursor": token}
+
+
 def search_sessions(
     home: Path,
     query: str,
     *,
     source: str | None = None,
     limit: int = 5,
+    project: str | None = None,
+    sources: list[str] | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    role: str | None = None,
+    exclude_session_id: str | None = None,
+    group_by: str = "turn",
+    sort: str = "relevance",
+    _page_offset: int | None = None,
     auto_sync: bool = False,
 ) -> list[dict[str, Any]]:
     """Search across harvested Antigravity, Claude Code, and Codex conversations."""
+    if source is not None and sources is not None:
+        raise ValueError("source and sources are mutually exclusive")
+    if group_by not in ("turn", "session") or sort not in ("relevance", "newest"):
+        raise ValueError("invalid group_by or sort")
+    if role is not None and role not in ("user", "assistant"):
+        raise ValueError("invalid role")
     clean_q = query.strip()[: store.QUERY_MAX]
     if not clean_q:
         return []
     limit = max(1, min(int(limit), 10))
     if auto_sync:
-        sync_episodes(home)
+        ensure_index(home)
 
     terms = list({t.lower(): t for t in store.TOKEN.findall(clean_q)}.values())[:8]
     long_terms = [t for t in terms if len(t) >= 3]
     short_terms = [t for t in terms if len(t) < 3]
 
     conditions: list[str] = []
-    params: dict[str, Any] = {"query": clean_q, "limit": limit}
+    params: dict[str, Any] = {"query": clean_q, "limit": limit + int(_page_offset is not None),
+                              "offset": _page_offset or 0}
 
     if long_terms:
         conditions.append("t.rowid IN (SELECT rowid FROM turns_fts WHERE turns_fts MATCH :fts)")
@@ -785,22 +1077,62 @@ def search_sessions(
     conditions.append("instr(lower(t.content), lower(:query)) > 0")
     score = " + ".join(f"(instr(lower(t.content), lower(:{k})) > 0)" for k in keys) or "1"
 
-    src_filter = ""
-    if source and source.strip():
-        params["kind"] = source.strip().lower()
-        src_filter = "AND t.kind = :kind"
-
-    sql = f"""
-        SELECT t.session_id, t.kind, t.turn_index, t.role, t.content, t.ts, t.raw_chars, s.cwd
-        FROM turns t
-        LEFT JOIN episode_sources s ON s.session_id = t.session_id
-        WHERE ({" OR ".join(conditions)}) {src_filter}
-        ORDER BY ({score}) DESC, (instr(lower(t.content), lower(:query)) > 0) DESC, t.ts DESC
-        LIMIT :limit
-    """
+    filters = []
+    if sources is not None or source:
+        kinds = sources if sources is not None else [source]
+        names = []
+        for i, kind in enumerate(kinds):
+            names.append(f":kind{i}")
+            params[f"kind{i}"] = kind.strip().lower()
+        filters.append("t.kind IN (" + ",".join(names) + ")")
+    if role:
+        filters.append("t.role = :role")
+        params["role"] = role
+    if exclude_session_id:
+        filters.append("t.session_id != :excluded")
+        params["excluded"] = exclude_session_id
+    for name, value, op in (("since", since, ">="), ("until", until, "<")):
+        if value is not None:
+            dt = datetime.fromisoformat(value)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            filters.append(f"julianday(t.ts) {op} julianday(:{name})")
+            params[name] = dt.astimezone(timezone.utc).isoformat()
+    if project is not None:
+        belongs = project_matcher(home, project)
+        filters.append("belongs(t.kind, s.cwd, t.session_id)")
+    suffix = "".join(" AND " + clause for clause in filters)
     conn = open_episodes_db(home)
     try:
-        rows = conn.execute(sql, params).fetchall()
+        if project is not None:
+            conn.create_function("belongs", 3, belongs)
+
+        def ranked(predicates, weight):
+            stable = "julianday(ts) DESC, session_id, turn_index"
+            best = "points DESC, exact DESC, " + stable
+            order = stable if sort == "newest" else best
+            if sort == "newest" and group_by == "session":
+                order = "latest DESC, session_id"
+            grouped = "WHERE pos=1" if group_by == "session" else ""
+            return conn.execute(f"""
+                WITH hits AS (
+                    SELECT t.rowid AS rid, t.session_id, t.turn_index, t.ts,
+                           ({weight}) AS points, instr(lower(t.content),lower(:query))>0 AS exact
+                    FROM turns t JOIN episode_sources s ON s.session_id=t.session_id
+                    WHERE ({" OR ".join(predicates)}) {suffix}
+                ), ranked AS (
+                    SELECT *, row_number() OVER (PARTITION BY session_id ORDER BY {best}) AS pos,
+                           max(julianday(ts)) OVER (PARTITION BY session_id) AS latest,
+                           count(*) OVER (PARTITION BY session_id) AS hits_count FROM hits
+                ), page AS (
+                    SELECT *, row_number() OVER (ORDER BY {order}) AS seq FROM ranked {grouped}
+                    ORDER BY seq LIMIT :limit OFFSET :offset
+                )
+                SELECT t.*, s.cwd, page.hits_count FROM page JOIN turns t ON t.rowid=page.rid
+                LEFT JOIN episode_sources s ON s.session_id=t.session_id ORDER BY page.seq
+            """, params).fetchall()
+
+        rows = ranked(conditions, score)
         if not rows:
             bigrams: list[str] = []
             for t in terms:
@@ -811,23 +1143,12 @@ def search_sessions(
                             bigrams.append(bg)
             bigrams = bigrams[:12]
             if bigrams:
-                bg_params: dict[str, Any] = {"limit": limit}
-                if src_filter:
-                    bg_params["kind"] = params["kind"]
                 bg_conds: list[str] = []
                 for i, bg in enumerate(bigrams):
                     k = f"bg{i}"
-                    bg_params[k] = bg
+                    params[k] = bg
                     bg_conds.append(f"(instr(lower(t.content), lower(:{k})) > 0)")
-                bg_sql = f"""
-                    SELECT t.session_id, t.kind, t.turn_index, t.role, t.content, t.ts, t.raw_chars, s.cwd
-                    FROM turns t
-                    LEFT JOIN episode_sources s ON s.session_id = t.session_id
-                    WHERE ({" OR ".join(bg_conds)}) {src_filter}
-                    ORDER BY ({" + ".join(bg_conds)}) DESC, t.ts DESC
-                    LIMIT :limit
-                """
-                rows = conn.execute(bg_sql, bg_params).fetchall()
+                rows = ranked(bg_conds, " + ".join(bg_conds))
                 terms = bigrams
     finally:
         conn.close()
@@ -836,6 +1157,7 @@ def search_sessions(
         {
             "session_id": r["session_id"],
             "source": r["kind"],
+            **({"hit_count": r["hits_count"]} if group_by == "session" else {}),
             "turn_index": int(r["turn_index"]),
             "role": r["role"],
             "cwd": r["cwd"] or "",
@@ -861,7 +1183,7 @@ def get_recent_sessions(
     limit = max(1, min(int(limit), 10))
     turns_per_session = max(1, min(int(turns_per_session), 8))
     if auto_sync:
-        sync_episodes(home)
+        ensure_index(home)
 
     conn = open_episodes_db(home)
     try:
@@ -947,6 +1269,7 @@ def get_session_turns(
     char_offset: int = 0,
     max_chars: int = DEFAULT_TURN_READ_CHARS,
     collapse_assistant: bool = True,
+    project: str | None = None,
     auto_sync: bool = True,
 ) -> dict[str, Any]:
     """Read full or paginated dialog turns of a specific session with explicit storage vs pagination metadata."""
@@ -957,15 +1280,16 @@ def get_session_turns(
     char_offset = max(0, int(char_offset))
     max_chars = max(200, min(int(max_chars), MAX_TURN_READ_CHARS))
     if auto_sync:
-        sync_episodes(home)
+        ensure_index(home)
 
     conn = open_episodes_db(home)
     try:
+        conn.execute("BEGIN")
         src = conn.execute(
             "SELECT session_id, kind, cwd, first_ts, last_ts, turn_count FROM episode_sources WHERE session_id=?",
             (sid,),
         ).fetchone()
-        if src is None:
+        if src is None or (project and not project_matcher(home, project)(src["kind"], src["cwd"], sid)):
             return {"session_id": sid, "found": False, "turns": []}
 
         total_turns = int(src["turn_count"])

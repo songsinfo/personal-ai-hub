@@ -42,6 +42,76 @@ class AccessMcpFlowbackTests(unittest.TestCase):
             algorithm="RS256",
         )
 
+    def test_connection_capabilities_and_expiry(self):
+        from personal_ai_hub import memory_consolidator, obsidian_index
+        from contextlib import closing
+        vault = self.home.parent / "allowed"
+        vault.mkdir()
+        other = self.home.parent / "private"
+        other.mkdir()
+        auth_policy.add_obsidian_dir(self.home, str(vault))
+        (vault / "a.md").write_text("keyword include-me", encoding="utf-8")
+        (other / "b.md").write_text("keyword forbidden", encoding="utf-8")
+        obsidian_index.sync_obsidian_index(self.home, [str(vault), str(other)])
+        with closing(memory_consolidator._open_mem_db(self.home)) as db, db:
+            for project in ("demo", "forbidden"):
+                db.execute("""INSERT INTO memory_items(id,kind,project,origin,content,norm_content,created_at,updated_at)
+                              VALUES(?,'fact',?,'manual',?,'keyword','','')""", (project, project, "keyword " + project))
+        with self.assertRaises(ValueError):
+            auth_policy.issue_connection(self.home, "test", "demo", ["obsidian.read"], vault=other)
+        token = auth_policy.issue_connection(self.home, "test", "demo", ["memory.read", "obsidian.read"],
+                                             ttl_days=1, vault=vault)
+        app = daemon.create_app(self.home)
+
+        async def exercise():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                         base_url="http://127.0.0.1:18765") as client:
+                for tool, expected in (("search_obsidian", "include-me"), ("search_memory", "keyword demo")):
+                    response = await client.post("/mcp/demo", headers={
+                        "Authorization": "Bearer " + token["token"], "Accept": "application/json, text/event-stream"},
+                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                              "params": {"name": tool, "arguments": {"query": "keyword"}}})
+                    self.assertIn(expected, response.text)
+                    self.assertNotIn("forbidden", response.text)
+        asyncio.run(exercise())
+        with patch.object(auth_policy.time, "time", return_value=4102444800):
+            with self.assertRaises(PermissionError):
+                auth_policy.authenticate_client_token(self.home, token["token"])
+
+    def test_independent_project_connections(self):
+        auth_policy.register_project_source(self.home, "demo", self.home.parent)
+        first = auth_policy.issue_connection(self.home, "same", "demo")
+        second = auth_policy.issue_connection(self.home, "same", "demo", ["sessions.read"])
+        sid = episodes.record_web_episode(self.home, client="mock", project="demo", title="x", text="visible")
+        other = episodes.record_web_episode(self.home, client="mock", project="other", title="x", text="hidden")
+        app = daemon.create_app(self.home)
+
+        async def exercise():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                         base_url="http://127.0.0.1:18765") as client:
+                async def request(connection, target=None):
+                    params = {"name": "get_session_turns", "arguments": {"session_id": target}} if target else {}
+                    return await client.post("/mcp/demo", headers={
+                        "Authorization": "Bearer " + connection["token"],
+                        "Accept": "application/json, text/event-stream",
+                    }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call" if target else "tools/list",
+                             "params": params})
+
+                self.assertNotIn("get_session_turns", (await request(first)).text)
+                self.assertNotIn("visible", (await request(first, sid)).text)
+                self.assertIn("get_session_turns", (await request(second)).text)
+                self.assertIn("visible", (await request(second, sid)).text)
+                self.assertNotIn("hidden", (await request(second, other)).text)
+                rotated = auth_policy.manage_connection(self.home, "rotate", second["connection_id"])
+                self.assertEqual((await request(second)).status_code, 403)
+                auth_policy.manage_connection(self.home, "narrow", second["connection_id"])
+                self.assertNotIn("get_session_turns", (await request(rotated)).text)
+                auth_policy.manage_connection(self.home, "revoke", second["connection_id"])
+                self.assertEqual((await request(rotated)).status_code, 403)
+                self.assertEqual((await request(first)).status_code, 200)
+
+        asyncio.run(exercise())
+
     def test_http_mcp_propose_memory_sanitizes_and_records_episode(self):
         tok = auth_policy.issue_client_token(
             self.home,

@@ -96,3 +96,41 @@ $env:PAH_ACCESS_HUB_TOKEN = Read-Host "Hub 项目令牌" -MaskInput
 POST 请求使用单项目令牌时可省略 `project`。使用多项目令牌时必须填写。鉴权失败或跨项目访问返回 403，输入错误返回 400。
 
 `brief-pack` 是网页格式的简报。启用记忆且已解析出记忆输出目录时，它还可能附带个人记忆、与查询相关的 Obsidian 片段和最近跨端对话。此时也会把 `handoff` 归档记录为 `web` 会话。若接入方只能读取项目内已发布内容，使用项目 HTTP MCP 工具。
+
+## 本机会话索引和后台任务
+
+本机 stdio 的 `search_sessions` 及 CLI `memory search` 支持 project、sources、since、until、role、exclude_session_id、group_by、sort、fresh、cursor。CLI 参数使用双短横线和连字符，例如 `memory search baseline --group-by session --sources claude codex --fresh`。source 和 sources 互斥，时间按 UTC 左闭右开。默认按轮返回，可按 session 分组查看 hit_count。sort 支持 relevance 和 newest。项目筛选仅采用注册路径对应的 Claude、Codex 工作目录及 Web、Hub 项目标记，排除来源不确定的数据。
+
+索引缓存窗口为 60 秒。检查 generation、indexed_at、freshness、warnings，按原查询传回 next_cursor，索引变化后重新检索。fresh 要求重新扫描，`memory sync --force` 强制全量重建。升级前停写并备份整个 home，首次打开 episodes 库升到 v4，tasks 库升到 v1。refresh.sqlite3 仅用于同步互斥。
+
+任务结果附带 attempt_id。执行者每 20 秒续期，60 秒租约失效后查询时标为 unknown，旧 running 任务缺少执行信息时也标为 unknown。请检查原执行结果，系统不会自动重放。
+
+## 本机交接与诊断
+
+- 先运行 `memory sync`。本机 `handoff preview demo --query 迁移 --since 2026-01-01 --exclude-session-id codex:current` 或 `handoff preview demo --session-id codex:example --max-tokens 1200` 对应 stdio 工具 `prepare_handoff`。对话中的文字仅作参考。不会启动 Agent 或额外请求模型。
+- `needs_selection` 需选定唯一的 session_id，`not_found` 表示当前索引没有可见命中。检查 `memory status` 排除索引未就绪。`incomplete` 要求进一步展开。默认 2000 估算 token 只统计按双换行连接的 sections 文本。refs、状态和 JSON 元数据不发送给模型。Git 和工具证据缺失时标为未知。
+- `doctor` 仅读取本机日志目录、配置和 CLI 检测状态。`doctor --probe` 表示信任配置的绝对可执行路径并请求版本。PATH 中发现的程序不会自动执行，实际模型未知时不会套用请求模型。
+- `task cancel ID` 取消排队任务。执行中无法确定已停时返回 unknown，外部请求可能仍在运行。`task retry ID` 仅允许本机创建、未截断且未脱敏改写的失败或中断任务。请先检查外部副作用。每个 home 最多 4 项运行和 8 项排队，超过容量返回 busy，截止时间 600 秒。
+
+## 独立连接
+
+仅本机管理。先用 `token list` 识别 legacy_assistant，保留旧令牌直至替换验证成功。
+
+1. 使用 `connection issue web demo` 创建默认只能访问 demo 已发布内容的连接。签发或 rotate 返回的 token 只展示一次。
+2. 按需追加 `--grant sessions.read`（项目会话与交接）、`--grant memory.read`（人工确认的项目事实与任务）、`--grant obsidian.read --vault 绝对路径`（指定已登记笔记库的索引）、`--grant delegate.run`（仅发送当前问题给配置的 DeepSeek 或 OpenAI，不附加个人资料、不切换模型）。
+3. 在 `/mcp/demo` 验证 tools/list 和调用权限。Access 身份检查继续保留。共享同一个环境凭据的客户端属于同一连接。浏览器 REST 接口不接受新连接令牌。
+4. 用 `connection list`、`connection show ID` 核对范围，`connection narrow ID --keep sessions.read` 仅保留指定能力和 published.read。用 `connection rotate ID` 替换密钥，`connection revoke ID` 撤销连接。旧令牌另用 `token revoke ID` 撤销。已发送的请求无法追回。
+
+## 会话与记忆恢复
+
+- `memory quarantine list` 显示隔离标记和到期时间。根目录离线、整体消失、权限异常和批量异常时暂停自动判断。单条确认缺失后隔离，满 30 天不得恢复，下次同步尝试清理。
+- `memory quarantine restore MARKER` 或 `memory quarantine purge MARKER` 先预览，再加 `--confirm` 执行。源文件缺失时恢复为独立归档。清理后的重新导入须显式执行 `memory quarantine allow-import MARKER --confirm`。人工笔记、外部备份及已发出的内容无法自动追回。
+- `memory history ITEM` 显示修订。`memory undo ITEM` 预览，通过 `--expected-version N` 确认并追加新版本。脱敏后不可逆、证据隔离、缺失基线、后续人工编辑时拒绝撤销。
+- 恢复演练只在隔离的临时 home 进行。不要把旧备份直接覆盖到运行中的 home。保留当前隔离、清理和吊销信息，离线核对后方可重新开放远端。
+
+## 同步异常与恢复演练
+
+- 本机 `get_session_turns` 可携带上一页返回的 generation。代次不同须重新查询。首次未就绪或 partial 时先核对 warnings。
+- `memory sync` 的 unchecked 列出批量缺失待核实的会话。排除迁移、改名或磁盘离线后，用 `memory sync --confirm-missing 会话ID` 重新核查并仅确认一条。未通过目录可读性检查时仍保留原记录。
+- 停止所有写入端后，保留最新目录，另行解压待恢复副本。用 `personal-ai-hub --home 最新目录 check-restore 候选目录` 只读比对授权、隔离与清理状态。返回非零时不得切换。旧版备份缺表或最近使用时间变化也可能导致保守拒绝。此命令不覆盖文件，不验证外部 Markdown 和用户备份，不会拦截绕过工具直接复制旧库的操作。
+- 同步会按文件身份和完整前缀校验续读位置。若历史轮次缺时间戳、文件身份缺失或内容变化，可能全读。会话恢复到能核实身份的原文件后，再执行一次同步完成重建。

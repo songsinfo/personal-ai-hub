@@ -7,7 +7,7 @@ import json
 import logging
 import os
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Annotated, Any
@@ -96,6 +96,8 @@ def build_scoped_http_mcp(
     proposals_enabled: bool = False,
     include_global: bool = False,
     include_assistant: bool = False,
+    grants: list[str] | None = None,
+    connection_id: str | None = None,
 ) -> FastMCP:
     """Create a project-locked Streamable HTTP MCP server (no project argument, no write execution tools)."""
     proj = store.slug(project)
@@ -128,6 +130,13 @@ def build_scoped_http_mcp(
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def get_session_brief(focus_query: FocusQuery = "") -> dict[str, Any]:
         """Return a strictly <=800-token brief of published facts and read-only git status for this project."""
+        if grants is not None:
+            if focus_query.strip():
+                matches = store.search_shared(home, proj, focus_query, 3)
+            else:
+                matches = [{"title": n["title"], "excerpt": n["body"][:200]}
+                           for n in store.list_notes(home, "shared", proj)[-3:]]
+            return {"project": proj, "matches": matches}
         return briefing.build_session_brief(
             home,
             proj,
@@ -136,6 +145,75 @@ def build_scoped_http_mcp(
             include_owner_inbox_titles=False,
             include_global=include_global,
         )
+
+    if grants is not None and "sessions.read" in grants:
+        from . import episodes
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def search_sessions(query: server.Query, limit: server.Limit = 5) -> dict[str, Any]:
+            """Search indexed conversations for this project."""
+            matches = episodes.search_sessions(home, query, limit=limit, project=proj, group_by="session")
+            for match in matches:
+                match.pop("cwd", None)
+            return {"matches": matches}
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def get_session_turns(session_id: str, turn_index: int = 0, char_offset: int = 0) -> dict[str, Any]:
+            """Read a page from a conversation in this project."""
+            result = episodes.get_session_turns(home, session_id, project=proj, turn_index=turn_index,
+                                                char_offset=char_offset, auto_sync=False)
+            result.pop("cwd", None)
+            return result
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def prepare_handoff(session_id: str, max_tokens: int = 2000) -> dict[str, Any]:
+            """Prepare a read-only handoff from a session in this project."""
+            from .handoff import prepare_handoff as prepare
+            return prepare(home, proj, session_id=session_id, max_tokens=max_tokens)
+
+    if grants and "memory.read" in grants:
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def search_memory(query: server.Query, limit: server.Limit = 5) -> dict[str, Any]:
+            """Search explicitly confirmed project facts."""
+            from . import memory_consolidator
+            with closing(memory_consolidator._open_mem_db(home)) as db:
+                rows = db.execute("""SELECT kind,content FROM memory_items WHERE project=? AND origin='manual'
+                                    AND status='active' AND kind IN ('task','fact')
+                                    AND instr(lower(content),lower(?))>0 ORDER BY updated_at DESC LIMIT ?""",
+                                  (proj, query, limit))
+                return {"matches": [{"kind": r[0], "content": PrivacyGatekeeper().sanitize(r[1]).text} for r in rows]}
+
+    if grants and "obsidian.read" in grants:
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def search_obsidian(query: server.Query, limit: server.Limit = 3) -> dict[str, Any]:
+            """Search only the authorized indexed vault."""
+            from . import obsidian_index, lifecycle
+            lifecycle.check_generated_reads(home)
+            with auth_policy.connect_auth(home, readonly=True) as db:
+                root = db.execute("SELECT root FROM connection_vaults WHERE id=?", (connection_id,)).fetchone()
+            cfg = auth_policy.load_runtime_config(home, include_env=False)
+            if not root or root[0] not in cfg.sources.obsidian_dirs:
+                raise PermissionError("vault unavailable")
+            with closing(obsidian_index._open_index(home)) as db:
+                rows = db.execute("""SELECT path,rel_path,body FROM chunks WHERE root=?
+                                    AND instr(lower(body),lower(?))>0 ORDER BY id DESC LIMIT ?""",
+                                  (root[0], query, limit))
+                return {"matches": [{"rel_path": r[1], "excerpt": PrivacyGatekeeper().sanitize(
+                        store._excerpt(r[2], query, [query])).text} for r in rows
+                        if Path(r[0]).is_file() and Path(r[0]).resolve().is_relative_to(Path(root[0]))]}
+
+    if grants and "delegate.run" in grants:
+        from . import tasks
+
+        @mcp.tool()
+        def ask_agent(question: server.Query) -> dict[str, Any]:
+            """Send only this question to the configured API provider."""
+            return tasks.submit_routed_task(home, question, project=proj, owner=connection_id, scoped=True)
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def get_task_result(task_id: str) -> dict[str, Any]:
+            """Read this connection's own task."""
+            return tasks.get_task(home, task_id, owner=connection_id)
 
     if proposals_enabled:
 
@@ -174,7 +252,7 @@ def build_scoped_http_mcp(
             return {"id": prop_id, "status": "pending"}
 
     if include_assistant:
-        server.register_assistant_tools(mcp, home)
+        server.register_assistant_tools(mcp, home, connection_id=connection_id)
 
     return mcp
 
@@ -200,6 +278,8 @@ def create_app(home: Path, *, runtime_status: dict[str, dict[str, Any]] | None =
         cfg = live_cfg.get()
         origin = _check_origin(request, cfg.server.allowed_extension_origins)
         token_info = auth_policy.authenticate_client_token(home, _extract_bearer(request))
+        if "connection_id" in token_info:
+            raise PermissionError("connection requires project MCP endpoint")
         return token_info, _cors_headers(origin), cfg
 
     async def options_handler(request: Request) -> Response:
@@ -355,7 +435,7 @@ def create_app(home: Path, *, runtime_status: dict[str, dict[str, Any]] | None =
                     if url_proj == "assistant":
                         if "assistant" not in token_info["allowed_projects"]:
                             raise PermissionError("token is not authorized for /mcp/assistant")
-                        mcp_srv = server.build_assistant_server(home, stateless_http=True)
+                        mcp_srv = server.build_assistant_server(home, stateless_http=True, connection_id=token_info["id"])
                     else:
                         proj = auth_policy.resolve_authorized_project(token_info, url_proj)
                         mcp_srv = build_scoped_http_mcp(
@@ -363,6 +443,8 @@ def create_app(home: Path, *, runtime_status: dict[str, dict[str, Any]] | None =
                             proj,
                             token_info["client"],
                             proposals_enabled=token_info["allow_proposals"],
+                            grants=token_info.get("capabilities"),
+                            connection_id=token_info.get("id"),
                             include_global="global" in token_info["allowed_projects"],
                             include_assistant="assistant" in token_info["allowed_projects"],
                         )

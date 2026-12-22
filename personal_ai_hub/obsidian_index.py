@@ -248,6 +248,8 @@ def search_obsidian(
     auto_sync: bool = True,
 ) -> list[dict[str, Any]]:
     """Search heading-chunked Obsidian Markdown notes with FTS5 trigram + short CJK fallback."""
+    from .lifecycle import check_generated_reads
+    check_generated_reads(home)
     if not roots:
         return []
     clean_q = query.strip()[: store.QUERY_MAX]

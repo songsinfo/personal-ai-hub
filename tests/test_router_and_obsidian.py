@@ -240,6 +240,49 @@ class RouterAndObsidianTests(unittest.TestCase):
         self.assertNotIn("notion_hits", res["context"])
         self.assertNotIn("need_notion", res["route"])
 
+    def test_stdio_project_handoff_and_recovery(self):
+        from personal_ai_hub import lifecycle
+
+        auth_policy.register_project_source(self.home, "my-app", str(self.project_dir))
+        logs = self.root / "logs"
+        logs.mkdir()
+        for name, cwd in (("original", self.project_dir), ("other", self.obsidian)):
+            entries = [{"type": "session_meta", "payload": {"id": name, "cwd": str(cwd)}}]
+            for role, text in (("user", "continue-work"), ("assistant", "progress-" + name)):
+                entries.append({"type": "response_item", "timestamp": "2026-01-01T00:00:00Z",
+                                "payload": {"type": "message", "role": role,
+                                            "content": [{"type": "input_text", "text": text}]}})
+            (logs / (name + ".jsonl")).write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
+        current = self.root / "claude"
+        current.mkdir()
+        (current / "now.jsonl").write_text(json.dumps({"type": "user", "cwd": str(self.project_dir),
+            "timestamp": "2026-01-01T12:00:00Z", "message": {"content": "continue-work"}}) + "\n", encoding="utf-8")
+        roots = {"codex": logs, "claude": current}
+        episodes.sync_episodes(self.home, roots=roots)
+
+        async def exercise():
+            params = StdioServerParameters(command=sys.executable, cwd=str(ROOT),
+                args=["-m", "personal_ai_hub", "--home", str(self.home), "serve-assistant"])
+            async with stdio_client(params) as streams, ClientSession(*streams) as session:
+                await session.initialize()
+                args = {"project": "my-app", "query": "continue-work", "since": "2026-01-01", "until": "2026-01-02"}
+                multiple = await session.call_tool("prepare_handoff", args)
+                self.assertEqual(multiple.structuredContent["status"], "needs_selection")
+                args["exclude_session_id"] = "claude:now"
+                handoff = await session.call_tool("prepare_handoff", args)
+                self.assertEqual(handoff.structuredContent["status"], "ready")
+                self.assertIn("progress-original", str(handoff.structuredContent))
+                self.assertNotIn("progress-other", str(handoff.structuredContent))
+                (logs / "original.jsonl").unlink()
+                episodes.sync_episodes(self.home, roots=roots)
+                self.assertEqual((await session.call_tool("prepare_handoff", args)).structuredContent["status"],
+                                 "not_found")
+                lifecycle.manage(self.home, "restore", lifecycle.marker("codex:original"), confirm=True)
+                episodes.sync_episodes(self.home, roots=roots)
+                self.assertEqual((await session.call_tool("prepare_handoff", args)).structuredContent["status"], "ready")
+
+        asyncio.run(exercise())
+
     def test_live_assistant_stdio_mcp_server(self):
         (self.obsidian / "脱敏测试.md").write_text(
             "排查网关令牌 sk-1234567890abcdef1234567890abcdef 泄露。\n",
@@ -270,6 +313,7 @@ class RouterAndObsidianTests(unittest.TestCase):
                             "search_memory",
                             "search_sessions",
                             "get_session_turns",
+                            "prepare_handoff",
                         },
                     )
                     self.assertNotIn("search_notion", tools)

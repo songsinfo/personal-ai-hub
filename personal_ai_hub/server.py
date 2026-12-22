@@ -64,7 +64,7 @@ def run(home, project, client, *, proposals_enabled=False):
     build_server(home, project, client, proposals_enabled=proposals_enabled).run(transport="stdio")
 
 
-def register_assistant_tools(server: FastMCP, home) -> None:
+def register_assistant_tools(server: FastMCP, home, *, owner=False, connection_id=None) -> None:
     """Register Obsidian, memory, cross-client session, source listing, and routed ask_agent tools on a FastMCP instance."""
     ro = ToolAnnotations(readOnlyHint=True)
 
@@ -120,12 +120,13 @@ def register_assistant_tools(server: FastMCP, home) -> None:
         wait_sec: float = tasks.DEFAULT_WAIT_SECONDS,
     ) -> dict[str, Any]:
         """Delegate a question to local/cloud agents (@codex/@agy/@claude/@openai/@deepseek). Use this for Notion queries (routed to local codex/antigravity with official Notion MCP) or when local Obsidian/memory does not contain the answer. Returns immediately if finished within wait_sec (default 20s), otherwise continues in background and returns task_id for get_task_result."""
-        return tasks.submit_routed_task(home, question, project=project, dry_run=dry_run, wait_sec=wait_sec)
+        return tasks.submit_routed_task(home, question, project=project, dry_run=dry_run, wait_sec=wait_sec,
+                                        owner="local" if owner else connection_id or "legacy")
 
     @server.tool(annotations=ro)
     def get_task_result(task_id: str) -> dict[str, Any]:
         """Poll the status and final redacted result of a background ask_agent task by task_id."""
-        return tasks.get_task(home, task_id)
+        return tasks.get_task(home, task_id, owner=None if owner else connection_id or "legacy")
 
     @server.tool(annotations=ro)
     def get_core_memory() -> dict[str, Any]:
@@ -150,7 +151,8 @@ def register_assistant_tools(server: FastMCP, home) -> None:
     def get_recent_sessions(source: str | None = None, limit: Limit = 3) -> dict[str, Any]:
         """Get the latest active conversations across Antigravity, Claude Code, and Codex (no keywords needed)."""
         t0 = time.monotonic()
-        sessions = episodes.get_recent_sessions(home, source=source, limit=limit, auto_sync=True)
+        state = episodes.ensure_index(home)
+        sessions = episodes.get_recent_sessions(home, source=source, limit=limit, auto_sync=False)
         query_logger.log_query_event(
             home,
             surface="mcp",
@@ -160,23 +162,47 @@ def register_assistant_tools(server: FastMCP, home) -> None:
             session_ids=[s["session_id"] for s in sessions],
             ms=int((time.monotonic() - t0) * 1000),
         )
-        return {"sessions": sessions}
+        return {"sessions": sessions, **(state if owner else {})}
 
-    @server.tool(annotations=ro)
-    def search_sessions(query: Query, source: str | None = None, limit: Limit = 5) -> dict[str, Any]:
-        """Search past conversations across Antigravity, Claude Code, and Codex (source='agy'|'claude'|'codex')."""
+    def _search(query: Query, source: str | None = None, limit: Limit = 5,
+                project: str | None = None, sources: list[str] | None = None,
+                since: str | None = None, until: str | None = None, role: str | None = None,
+                exclude_session_id: str | None = None, group_by: str = "turn", sort: str = "relevance", fresh: bool = False,
+                cursor: str | None = None) -> dict[str, Any]:
+        """Search agy/claude/codex/web/hub turns by project, UTC interval or role. Use group_by=session for distinct sessions."""
         t0 = time.monotonic()
-        matches = episodes.search_sessions(home, query, source=source, limit=limit, auto_sync=True)
+        result = episodes.search_page(
+            home, query, cursor=cursor, fresh=fresh, source=source, limit=limit, project=project,
+            sources=sources, since=since, until=until, role=role, exclude_session_id=exclude_session_id,
+            group_by=group_by, sort=sort,
+        )
         query_logger.log_query_event(
             home,
             surface="mcp",
             action="search_sessions",
             query=query,
-            source=source or "all",
-            hits=len(matches),
+            source=source or (",".join(sources) if sources else "all"),
+            hits=len(result["matches"]),
             ms=int((time.monotonic() - t0) * 1000),
         )
-        return {"matches": matches}
+        return result if owner else {"matches": result["matches"]}
+
+    if owner:
+        from .handoff import prepare_handoff as prepare
+
+        @server.tool(annotations=ro)
+        def prepare_handoff(project: str, session_id: str | None = None, query: str | None = None,
+                            exclude_session_id: str | None = None, since: str | None = None,
+                            until: str | None = None, max_tokens: int = 2000) -> dict[str, Any]:
+            """Prepare a read-only excerpt from the local index. No model or worker is started."""
+            return prepare(home, project, session_id=session_id, query=query, exclude_session_id=exclude_session_id,
+                           since=since, until=until, max_tokens=max_tokens)
+
+    def _legacy_search(query: Query, source: str | None = None, limit: Limit = 5) -> dict[str, Any]:
+        """Search past conversations by message."""
+        return _search(query, source, limit)
+
+    server.tool(name="search_sessions", annotations=ro)(_search if owner else _legacy_search)
 
     @server.tool(annotations=ro)
     def get_session_turns(
@@ -185,9 +211,15 @@ def register_assistant_tools(server: FastMCP, home) -> None:
         turn_index: Annotated[int | None, Field(ge=0, description="Optional starting turn_index (or target turn when char_offset > 0)")] = None,
         char_offset: Annotated[int, Field(strict=True, ge=0, description="Character offset for paginating a long turn")] = 0,
         max_chars: Annotated[int, Field(strict=True, ge=200, le=episodes.MAX_TURN_READ_CHARS, description="Total character budget for this page")] = episodes.DEFAULT_TURN_READ_CHARS,
+        generation: int | None = None,
     ) -> dict[str, Any]:
         """Read full or paginated turns of a session by session_id. Check has_more/next_offset to paginate long turns, and storage_truncated to detect >250k storage caps."""
         t0 = time.monotonic()
+        if not owner and generation is not None:
+            raise ValueError("generation requires local access")
+        state = episodes.ensure_index(home) if generation is None else episodes.index_status(home)
+        if generation is not None and generation != state["generation"]:
+            raise ValueError("index changed; restart pagination")
         result = episodes.get_session_turns(
             home,
             session_id,
@@ -195,7 +227,7 @@ def register_assistant_tools(server: FastMCP, home) -> None:
             turn_index=turn_index,
             char_offset=char_offset,
             max_chars=max_chars,
-            auto_sync=True,
+            auto_sync=False,
         )
         query_logger.log_query_event(
             home,
@@ -207,10 +239,12 @@ def register_assistant_tools(server: FastMCP, home) -> None:
             returned_turns=len(result.get("turns", [])),
             ms=int((time.monotonic() - t0) * 1000),
         )
-        return result
+        if owner and state["generation"] != episodes.index_status(home)["generation"]:
+            raise ValueError("index changed; restart pagination")
+        return {**result, **(state if owner else {})}
 
 
-def build_assistant_server(home, *, stateless_http: bool = False):
+def build_assistant_server(home, *, stateless_http: bool = False, connection_id=None):
     """Build unified personal-assistant MCP exposing Obsidian, source listing, memory, and routed ask_agent."""
     home = auth_policy.ensure_outside_repo(home)
     mcp_kwargs: dict[str, Any] = {
@@ -226,7 +260,7 @@ def build_assistant_server(home, *, stateless_http: bool = False):
         mcp_kwargs["json_response"] = True
         mcp_kwargs["streamable_http_path"] = "/"
     server = FastMCP("Personal AI Hub Assistant", **mcp_kwargs)
-    register_assistant_tools(server, home)
+    register_assistant_tools(server, home, owner=not stateless_http, connection_id=connection_id)
     return server
 
 

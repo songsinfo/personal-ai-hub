@@ -9,6 +9,14 @@ Personal AI Hub 让 Codex、Claude Code 和 Antigravity 复用已发布的项目
 | 接入支持 Streamable HTTP 的客户端 | `daemon run` | 按令牌读取项目笔记和简报，可显式授权个人助手工具 |
 | 从手机查看项目或审批仓库修改 | `daemon run` 配合 Telegram Bot | 已配对的私聊可查简报、检索共享笔记和操作委派 |
 
+## 跨客户端继续工作（开发分支）
+
+在已注册项目上运行 `memory sync`，再用 `memory search 关键词 --project demo --group-by session` 找到会话。用 `handoff preview demo --session-id 会话ID` 查看交接内容。切换客户端后也可以用本机 stdio MCP 的 `prepare_handoff`，无需委派或新增模型调用。
+
+升级前停止 daemon 和所有写入端，备份整个数据目录及另行配置的 Markdown 输出目录。在隔离副本中检查 `memory status`、`connection list`、`memory quarantine list`，确认旧版授权和记忆记录完好后再切换。升级失败时保留失败副本及最新的吊销、隔离清单。恢复旧备份前保持远端关闭，运行 `personal-ai-hub --home 最新目录 check-restore 候选目录`，再逐项核对受限数据和授权。不要将含已清理正文或有效旧凭据的副本重新上线。
+
+[接口及操作说明](docs/01-interfaces-and-protocols.md#本机会话索引和后台任务) · [验收跟踪](docs/06-context-core-tickets.md)
+
 ## 1. Windows 快速开始（PowerShell）
 
 在仓库根目录打开 PowerShell。需要 Python 3.11+，其 SQLite 需支持 FTS5 trigram。下面用仓库里的虚构笔记验证从私人记录到发布和检索的流程，整个示例可以离线运行。首次安装依赖通常需要联网。

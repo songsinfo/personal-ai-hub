@@ -164,7 +164,17 @@ def parser():
 
     mem_cmd = sub.add_parser("memory", help="harvest, search, consolidate, and review cross-client memory")
     ms = mem_cmd.add_subparsers(dest="memory_command", required=True)
+    history = ms.add_parser("history", help="list redacted memory revisions")
+    history.add_argument("item")
+    undo = ms.add_parser("undo", help="preview a reversal or confirm with the expected version")
+    undo.add_argument("item")
+    undo.add_argument("--expected-version", type=int)
+    quarantine = ms.add_parser("quarantine", help="list, recover or purge missing sessions")
+    quarantine.add_argument("operation", choices=("list", "restore", "purge", "allow-import"))
+    quarantine.add_argument("marker", nargs="?")
+    quarantine.add_argument("--confirm", action="store_true")
     m_sync = ms.add_parser("sync", help="incrementally index local Antigravity, Claude Code, and Codex sessions")
+    m_sync.add_argument("--confirm-missing", metavar="SESSION_ID", help="confirm one previously unchecked missing log")
     m_sync.add_argument("--force", action="store_true", help="re-index all session files regardless of mtime/size")
     ms.add_parser("status", help="show harvested session stats, parse errors, and pending inferences")
     m_rec_sess = ms.add_parser("recent", help="show latest cross-client sessions without needing keywords")
@@ -174,6 +184,16 @@ def parser():
     m_srch.add_argument("query")
     m_srch.add_argument("--source", choices=("agy", "claude", "codex", "web", "hub"))
     m_srch.add_argument("--limit", type=int, default=5)
+    m_srch.add_argument("--cursor", help="next_cursor from the same query")
+    m_srch.add_argument("--fresh", action="store_true", help="refresh the index before searching")
+    m_srch.add_argument("--project", help="registered project")
+    m_srch.add_argument("--sources", nargs="+", choices=("agy", "claude", "codex", "web", "hub"))
+    m_srch.add_argument("--since", help="inclusive ISO date/time, default UTC")
+    m_srch.add_argument("--until", help="exclusive ISO date/time, default UTC")
+    m_srch.add_argument("--role", choices=("user", "assistant"))
+    m_srch.add_argument("--exclude-session-id")
+    m_srch.add_argument("--group-by", choices=("turn", "session"), default="turn")
+    m_srch.add_argument("--sort", choices=("relevance", "newest"), default="relevance")
     m_rec = ms.add_parser("recall", help="preview zero-LLM resident + situational memory recall for a query")
     m_rec.add_argument("query")
     m_rec.add_argument("--project")
@@ -203,8 +223,14 @@ def parser():
     r_chk.add_argument("--include-sent", action="store_true", help="include items already notified")
     rs.add_parser("reset", help="clear sent reminder deduplication records")
 
+    restore_check = sub.add_parser("check-restore", help="compare offline authorization and quarantine records")
+    restore_check.add_argument("candidate", type=Path)
+    doctor = sub.add_parser("doctor", help="check local log and CLI availability")
+    doctor.add_argument("--probe", action="store_true", help="trust configured absolute executables for --version")
     task_cmd = sub.add_parser("task", help="inspect background routed ask_agent tasks")
     ts = task_cmd.add_subparsers(dest="task_command", required=True)
+    ts.add_parser("cancel", help="cancel queued work or detach an unconfirmed running attempt").add_argument("task_id")
+    ts.add_parser("retry", help="retry an eligible local task with a new attempt").add_argument("task_id")
     t_show = ts.add_parser("show", help="show status and result of a background task")
     t_show.add_argument("task_id")
     t_list = ts.add_parser("list", help="list recent background routed tasks")
@@ -215,6 +241,32 @@ def parser():
     ask_cmd.add_argument("--project", help="optional explicit project slug")
     ask_cmd.add_argument("--dry-run", action="store_true", help="show routing decision and context without calling agent")
     ask_cmd.add_argument("--stdin", action="store_true", help="read question from standard input")
+
+    handoff = sub.add_parser("handoff", help="prepare a read-only handoff from the index")
+    preview = handoff.add_subparsers(required=True).add_parser("preview")
+    preview.add_argument("project")
+    target = preview.add_mutually_exclusive_group(required=True)
+    target.add_argument("--session-id")
+    target.add_argument("--query")
+    preview.add_argument("--exclude-session-id")
+    preview.add_argument("--since")
+    preview.add_argument("--until")
+    preview.add_argument("--max-tokens", type=int, default=2000)
+
+    connections = sub.add_parser("connection", help="manage per-project MCP grants")
+    commands = connections.add_subparsers(dest="operation", required=True)
+    issue = commands.add_parser("issue")
+    issue.add_argument("label")
+    issue.add_argument("project")
+    issue.add_argument("--vault", help="registered vault for obsidian.read")
+    issue.add_argument("--ttl-days", type=int)
+    issue.add_argument("--grant", action="append", choices=auth_policy.CAPABILITIES, default=[])
+    commands.add_parser("list")
+    for operation in ("show", "rotate", "revoke", "narrow"):
+        command = commands.add_parser(operation)
+        command.add_argument("id")
+        if operation == "narrow":
+            command.add_argument("--keep", action="append", choices=auth_policy.CAPABILITIES, default=[])
 
     tok = sub.add_parser("token", help="manage project-scoped client tokens")
     ts = tok.add_subparsers(dest="token_command", required=True)
@@ -419,12 +471,21 @@ def dispatch(a, home):
                     )
         case "memory":
             match a.memory_command:
+                case "history" | "undo":
+                    from . import revisions
+                    if a.memory_command == "history":
+                        return revisions.history(home, a.item)
+                    return revisions.undo(home, a.item, a.expected_version)
+                case "quarantine":
+                    from . import lifecycle
+                    return lifecycle.manage(home, a.operation, a.marker, confirm=a.confirm)
                 case "sync":
-                    return episodes.sync_episodes(home, force=a.force)
+                    return episodes.sync_episodes(home, force=a.force, confirmed_missing=a.confirm_missing)
                 case "recent":
                     return {
+                        **episodes.ensure_index(home),
                         "sessions": episodes.get_recent_sessions(
-                            home, source=a.source, limit=a.limit, auto_sync=True
+                            home, source=a.source, limit=a.limit, auto_sync=False
                         )
                     }
                 case "status":
@@ -433,7 +494,7 @@ def dispatch(a, home):
                     topics = memory_consolidator.list_topics(home)
                     core = memory_consolidator.read_core_memory(home)
                     return {
-                        **stats,
+                        **stats, **episodes.index_status(home),
                         "pending_inferences": len(pending),
                         "tracked_topics": len(topics),
                         "user_md_chars": len(core["user"]),
@@ -441,11 +502,11 @@ def dispatch(a, home):
                         "output_dir": core["output_dir"],
                     }
                 case "search":
-                    return {
-                        "matches": episodes.search_sessions(
-                            home, a.query, source=a.source, limit=a.limit, auto_sync=True
-                        )
-                    }
+                    return episodes.search_page(
+                        home, a.query, source=a.source, limit=a.limit, fresh=a.fresh, cursor=a.cursor,
+                        project=a.project, sources=a.sources, since=a.since, until=a.until,
+                        role=a.role, exclude_session_id=a.exclude_session_id, group_by=a.group_by, sort=a.sort,
+                    )
                 case "recall":
                     return memory_consolidator.recall_for_turn(home, a.query, project=a.project)
                 case "topics":
@@ -479,6 +540,15 @@ def dispatch(a, home):
             if not q_text:
                 raise ValueError("provide a question or pass --stdin")
             return router.ask(home, q_text, project=a.project, dry_run=a.dry_run)
+        case "handoff":
+            from .handoff import prepare_handoff
+            return prepare_handoff(home, a.project, session_id=a.session_id, query=a.query,
+                                   exclude_session_id=a.exclude_session_id, since=a.since, until=a.until,
+                                   max_tokens=a.max_tokens)
+        case "connection":
+            if a.operation == "issue":
+                return auth_policy.issue_connection(home, a.label, a.project, a.grant, a.ttl_days, a.vault)
+            return auth_policy.manage_connection(home, a.operation, getattr(a, "id", None), getattr(a, "keep", ()))
         case "token":
             match a.token_command:
                 case "issue":
@@ -527,8 +597,18 @@ def dispatch(a, home):
                     )
                 case "reset":
                     return {"cleared": reminders.reset_sent(home)}
+        case "check-restore":
+            from .lifecycle import check_restore
+            return check_restore(home, a.candidate)
+        case "doctor":
+            from .executors import doctor
+            return doctor(home, probe=a.probe)
         case "task":
             match a.task_command:
+                case "cancel":
+                    return tasks.cancel(home, a.task_id)
+                case "retry":
+                    return tasks.retry(home, a.task_id)
                 case "show":
                     return tasks.get_task(home, a.task_id)
                 case "list":

@@ -28,6 +28,12 @@ _SCOPE_RANK = {name: idx for idx, name in enumerate(SCOPES)}
 
 AUTH_SCHEMA = """
 PRAGMA secure_delete=ON;
+CREATE TABLE IF NOT EXISTS connection_vaults(id TEXT PRIMARY KEY, root TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS connections (
+    id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, label TEXT NOT NULL,
+    project TEXT NOT NULL, capabilities TEXT NOT NULL, created_at TEXT NOT NULL,
+    expires_at REAL, last_used REAL, revoked_at TEXT
+);
 CREATE TABLE IF NOT EXISTS client_tokens (
     id TEXT PRIMARY KEY,
     token_hash TEXT UNIQUE NOT NULL,
@@ -620,6 +626,73 @@ def read_cc_switch_claude_settings(settings_path: Path | None = None) -> dict[st
 # -------------------- Scoped Client Tokens --------------------
 
 
+CAPABILITIES = ("published.read", "sessions.read", "memory.read", "obsidian.read", "delegate.run")
+
+
+def require_grant(home, cid, project, capability):
+    with connect_auth(home, readonly=True) as db:
+        row = db.execute("""SELECT capabilities FROM connections WHERE id=? AND project=? AND revoked_at IS NULL
+                            AND (expires_at IS NULL OR expires_at>?)""", (cid, project, time.time())).fetchone()
+        if not row or capability not in json.loads(row["capabilities"]):
+            raise PermissionError("connection unavailable")
+
+
+def issue_connection(home, label, project, capabilities=(), ttl_days=None, vault=None):
+    project = store.slug(project)
+    label = store.slug(label)
+    if project in ("assistant", "global", "all"):
+        raise ValueError("select one project")
+    grants = set(capabilities) | {"published.read"}
+    if grants.difference(CAPABILITIES) or (ttl_days is not None and ttl_days <= 0):
+        raise ValueError("invalid capability or lifetime")
+    ensure_auth_store(home)
+    cid = uuid4().hex
+    raw = "pah_c1_" + secrets.token_urlsafe(32)
+    expiry = time.time() + ttl_days * 86400 if ttl_days else None
+    with connect_auth(home) as db:
+        if "obsidian.read" in grants:
+            roots = load_runtime_config(home, include_env=False).sources.obsidian_dirs
+            if not vault or str(Path(vault).resolve(strict=True)) not in roots:
+                raise ValueError("specify one registered vault with --vault")
+            db.execute("INSERT INTO connection_vaults VALUES(?,?)", (cid, str(Path(vault).resolve())))
+        db.execute("INSERT INTO connections VALUES(?,?,?,?,?,?,?,NULL,NULL)",
+                   (cid, _hash_token(raw), label, project, json.dumps(sorted(grants)), store.timestamp(), expiry))
+    return {"connection_id": cid, "token": raw, "project": project, "capabilities": sorted(grants)}
+
+
+def manage_connection(home, action, cid=None, capabilities=()):
+    ensure_auth_store(home)
+    with connect_auth(home) as db:
+        db.execute("BEGIN IMMEDIATE")
+        rows = db.execute("""SELECT id AS connection_id,label,project,capabilities,created_at,
+                             expires_at,last_used,revoked_at FROM connections WHERE ? IS NULL OR id=?""",
+                          (cid, cid)).fetchall()
+        items = [{**dict(r), "capabilities": json.loads(r["capabilities"])} for r in rows]
+        if action == "list":
+            return items
+        if not cid or not items:
+            raise ValueError("connection not found")
+        item = items[0]
+        if action == "show":
+            return item
+        if item["revoked_at"]:
+            raise ValueError("connection revoked")
+        if action == "revoke":
+            db.execute("UPDATE connections SET revoked_at=? WHERE id=?", (store.timestamp(), cid))
+        elif action == "narrow":
+            keep = set(capabilities) | {"published.read"}
+            if not keep.issubset(item["capabilities"]):
+                raise ValueError("cannot expand grants")
+            db.execute("UPDATE connections SET capabilities=? WHERE id=?", (json.dumps(sorted(keep)), cid))
+        elif action == "rotate":
+            raw = "pah_c1_" + secrets.token_urlsafe(32)
+            db.execute("UPDATE connections SET token_hash=? WHERE id=?", (_hash_token(raw), cid))
+            return {"connection_id": cid, "token": raw}
+        else:
+            raise ValueError("invalid connection operation")
+    return {"connection_id": cid, "action": action}
+
+
 def issue_client_token(
     home: Path,
     client: str,
@@ -673,6 +746,7 @@ def list_client_tokens(home: Path) -> list[dict[str, Any]]:
             "client": r["client"],
             "allowed_projects": json.loads(r["allowed_projects"]),
             "allow_proposals": bool(r["allow_proposals"]),
+            "legacy_assistant": "assistant" in json.loads(r["allowed_projects"]),
             "created_at": r["created_at"],
             "revoked_at": r["revoked_at"],
         }
@@ -699,6 +773,16 @@ def authenticate_client_token(home: Path, bearer_token: str) -> dict[str, Any]:
         raise PermissionError("invalid bearer token")
     thash = _hash_token(raw)
     ensure_auth_store(home)
+    if raw.startswith("pah_c1_"):
+        with connect_auth(home) as db:
+            now = time.time()
+            connection = db.execute("""UPDATE connections SET last_used=? WHERE token_hash=? AND revoked_at IS NULL
+                                       AND (expires_at IS NULL OR expires_at>?) RETURNING *""",
+                                    (now, thash, now)).fetchone()
+            if connection:
+                return {"id": connection["id"], "connection_id": connection["id"], "client": connection["label"],
+                        "allowed_projects": [connection["project"]], "allow_proposals": False,
+                        "capabilities": json.loads(connection["capabilities"])}
     with connect_auth(home, readonly=True) as db:
         row = db.execute(
             "SELECT id, client, allowed_projects, allow_proposals, revoked_at "

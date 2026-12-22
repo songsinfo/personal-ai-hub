@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -67,6 +68,42 @@ def _resolve_binary(configured: str, candidates: tuple[str, ...]) -> str:
         if found:
             return found
     raise RuntimeError(f"CLI executable not found; configure binary path or install one of {candidates}")
+
+
+def doctor(home, *, probe=False):
+    """Only explicitly configured absolute executables can be probed on owner request."""
+    from . import episodes
+    cfg = auth_policy.load_runtime_config(home, include_env=False)
+    roots = episodes.discover_default_log_roots()
+    clients = {}
+    for adapter in episodes.session_adapters():
+        kind = adapter.kind
+        field = "antigravity" if kind == "agy" else kind
+        configured = getattr(cfg.providers, field + "_binary")
+        detected = configured or shutil.which(kind)
+        if not detected and kind == "agy":
+            detected = shutil.which("antigravity")
+        path = Path(detected) if detected else None
+        available = bool(path and path.is_file() and os.access(path, os.X_OK))
+        version = "unverified"
+        if probe and configured and available and path.is_absolute() and path.suffix.lower() not in (".cmd", ".bat"):
+            try:
+                run = subprocess.run([str(path), "--version"], stdin=subprocess.DEVNULL, capture_output=True,
+                                     timeout=3, creationflags=_CREATION_FLAGS)
+                match = re.search(rb"\b\d+\.\d+(?:\.\d+)?\b", run.stdout + b"\n" + run.stderr)
+                if not run.returncode and match:
+                    version = match.group().decode("ascii")
+            except (OSError, subprocess.TimeoutExpired):
+                version = "probe failed"
+        clients[kind] = {
+            "configured": bool(configured), "path": str(path) if path else None,
+            "log_readable": roots[kind].is_dir() and os.access(roots[kind], os.R_OK),
+            "executable": available, "version": version, "resumable": adapter.resumable,
+            "parser_version": adapter.version, "actual_model": "unknown",
+            "requested_model": getattr(cfg.providers, field + "_model", "") or "unknown",
+            "advice": "" if available else f"Check providers.{field}_binary",
+        }
+    return {"clients": clients, "index": episodes.index_status(home)}
 
 
 def _run_cli(
