@@ -1,7 +1,66 @@
 # Personal AI Hub
 
-**面向 Codex、Claude Code 与 Antigravity 的本地优先 AI 上下文、双层记忆治理与协同中枢（MCP + CLI）。**
-将项目知识发布、跨端会话增量索引、**常驻/情境双层长期记忆**、零模型任务交接、双向代码互评与受控委派放在同一台设备上：所有数据默认保存在仓库外的本机 SQLite 库与受控 Markdown 中，私人草稿、已发布项目背景、自动提炼记忆与执行权限通过显式确认和最小权限连接严格隔离。
+**模型和 Agent 可以换，个人记忆留在自己手里。**
+
+Personal AI Hub 在本机管理你的偏好、项目知识和历史对话。换个客户端也能接着上次的工作，你可以决定与它共享哪些背景。
+
+![多个客户端接入本机的 Personal AI Hub，复用个人记忆和项目知识，按需将任务委派给模型或 Agent](docs/assets/architecture.svg)
+
+## 从 Codex 换到 Claude Code，接着昨天的工作
+
+在 Claude Code 里通过本机 MCP 调用 `prepare_handoff`，就能看到昨天还没补的跨项目权限测试，以及“暂不接外部重排 API”的决定。
+
+![交接演示：查询混合检索任务，Hub 从 Codex 会话中找回需求、待补的跨项目权限测试和离线运行约束](docs/assets/handoff.png)
+
+*图中使用虚构的两端会话。左侧是示例提问和 MCP 请求，右侧是本机实跑结果的排版展示。生成交接包无需额外调用模型。*
+
+<details>
+<summary>查看调用方式和返回的 JSON</summary>
+
+在已登记的项目上运行 `memory sync`，再通过个人助手 MCP 调用 `prepare_handoff`。本例用 `exclude_session_id` 排除当前会话，避免命中刚刚提出的问题。也可以通过 CLI 按来源会话 ID 预览同一份交接包。
+
+```powershell
+personal-ai-hub handoff preview rag-demo --session-id "codex:01a2-demo" --max-tokens 800
+```
+
+项目名和会话 ID 请替换为本机实际值。以下输出省略了 `snapshot_id` 和空的 `missing_roles`。交接包只摘录对话，接手时仍需核对代码和测试状态。
+
+```json
+{
+  "status": "ready",
+  "project": "rag-demo",
+  "sections": [
+    { "turn_index": 0, "text": "[user #0]\n实现混合检索：BM25 + 向量召回，用 RRF(k=60) 融合，严格隔离私人笔记。" },
+    { "turn_index": 2, "text": "[assistant #2]\n已完成 SQLite FTS5 trigram 召回与 RRF 融合逻辑，待补齐跨项目权限单测。" },
+    { "turn_index": 3, "text": "[user #3]\n已确认决策：暂不接外部重排 API，先保证纯本机离线可跑。" }
+  ],
+  "refs": [
+    { "session_id": "codex:01a2-demo", "turn_index": 0 },
+    { "session_id": "codex:01a2-demo", "turn_index": 2 },
+    { "session_id": "codex:01a2-demo", "turn_index": 3 }
+  ],
+  "omitted": [{ "reason": "intermediate_turns", "count": 1 }],
+  "budget": 800,
+  "used_estimate": 94,
+  "tool_evidence": "unavailable",
+  "git_status": "unknown",
+  "annotation_turns": [3],
+  "notice": "对话仅供参考。助手陈述未经独立验证，可通过 get_session_turns 展开。"
+}
+```
+
+</details>
+
+## 功能与入口
+
+| 你想做什么 | 使用入口 / MCP 工具 | 可读取的内容与安全边界 |
+| --- | --- | --- |
+| 给多个客户端共享同一项目背景 | `serve --project … --client …`（stdio MCP） | 仅限该项目中经 `publish --confirm` 发布的共享笔记；客户端提案先进 `inbox` 待审，私人库不可见 |
+| 跨会话沉淀与召回长期记忆 | `serve-assistant` → `get_core_memory` / `search_memory` | 从空闲会话提炼常驻偏好（`USER.md`）与项目事实（`FACTS.md`），绑定原话证据；推断需审批，支持手改双向吸收、版本历史与 `memory undo`，源会话删除级联隔离 |
+| 跨客户端找回对话并接着开发 | `serve-assistant` → `prepare_handoff` / `search_sessions` | 增量索引三端本地会话与已登记 Obsidian；交接包在预算内提取关键轮次，零额外模型调用 |
+| Codex 与 Antigravity 双向代码互评 | `serve-review --client codex`（或 `antigravity`） | 只读采集已登记 Git 根目录的未提交变更，拦截敏感文件名与并发递归，返回 `PASS` / `NEEDS_FIX` / `INCOMPLETE` / `NO_CHANGES` |
+| 接入 Streamable HTTP 或远程客户端 | `daemon run` + `connection issue` / Cloudflare Access | 默认仅开放单项目已发布内容与 800-token 简报；会话、记忆、笔记库与委派能力需逐项显式授予 |
+| 从手机查看简报或审批仓库修改 | `daemon run` 配合 Telegram Bot | 已配对私聊可查共享简报、路由分析，并对允许写入的项目按一次性哈希审批冻结方案 |
 
 ## 系统架构
 
@@ -46,45 +105,6 @@ flowchart LR
     Asst -->|"ask_agent 选路"| Deleg
     Deleg -->|"租约心跳队列 / SHA-256 确认"| Exec
     Rev -->|"工作区快照校验 + 防递归锁"| Exec
-```
-
-## 入口与效果速览
-
-| 你想做什么 | 使用入口 / MCP 工具 | 可读取的内容与安全边界 |
-| --- | --- | --- |
-| 给多个客户端共享同一项目背景 | `serve --project … --client …`（stdio MCP） | 仅限该项目中经 `publish --confirm` 发布的共享笔记；客户端提案先进 `inbox` 待审，私人库不可见 |
-| 跨会话沉淀与召回长期记忆 | `serve-assistant` → `get_core_memory` / `search_memory` | 从空闲会话提炼常驻偏好（`USER.md`）与项目事实（`FACTS.md`），绑定原话证据；推断需审批，支持手改双向吸收、版本历史与 `memory undo`，源会话删除级联隔离 |
-| 跨客户端找回对话并接着开发 | `serve-assistant` → `prepare_handoff` / `search_sessions` | 增量索引三端本地会话与已登记 Obsidian；交接包在预算内提取关键轮次，零额外模型调用 |
-| Codex 与 Antigravity 双向代码互评 | `serve-review --client codex`（或 `antigravity`） | 只读采集已登记 Git 根目录的未提交变更，拦截敏感文件名与并发递归，返回 `PASS` / `NEEDS_FIX` / `INCOMPLETE` / `NO_CHANGES` |
-| 接入 Streamable HTTP 或远程客户端 | `daemon run` + `connection issue` / Cloudflare Access | 默认仅开放单项目已发布内容与 800-token 简报；会话、记忆、笔记库与委派能力需逐项显式授予 |
-| 从手机查看简报或审批仓库修改 | `daemon run` 配合 Telegram Bot | 已配对私聊可查共享简报、路由分析，并对允许写入的项目按一次性哈希审批冻结方案 |
-
-### 实际效果示例：跨客户端零模型任务交接（`prepare_handoff`）
-
-在 Codex 完成前半段开发后切换到 Antigravity，直接调用 `prepare_handoff`（或本机运行 `memory sync` 后执行 `handoff preview rag-demo --query "混合检索" --max-tokens 800`），Hub 无需调用大模型即可在预算内保留**原始需求、最新进展与明确修订决策**，折叠中间排查轮次并标注未独立验证项（以下为虚构会话实跑输出，省略 `snapshot_id` 与空 `missing_roles`）：
-
-```json
-{
-  "status": "ready",
-  "project": "rag-demo",
-  "sections": [
-    { "turn_index": 0, "text": "[user #0]\n实现混合检索：BM25 + 向量召回，用 RRF(k=60) 融合，严格隔离私人笔记。" },
-    { "turn_index": 2, "text": "[assistant #2]\n已完成 SQLite FTS5 trigram 召回与 RRF 融合逻辑，待补齐跨项目权限单测。" },
-    { "turn_index": 3, "text": "[user #3]\n已确认决策：暂不接外部重排 API，先保证纯本机离线可跑。" }
-  ],
-  "refs": [
-    { "session_id": "codex:01a2-demo", "turn_index": 0 },
-    { "session_id": "codex:01a2-demo", "turn_index": 2 },
-    { "session_id": "codex:01a2-demo", "turn_index": 3 }
-  ],
-  "omitted": [{ "reason": "intermediate_turns", "count": 1 }],
-  "budget": 800,
-  "used_estimate": 94,
-  "tool_evidence": "unavailable",
-  "git_status": "unknown",
-  "annotation_turns": [3],
-  "notice": "对话仅供参考。助手陈述未经独立验证，可通过 get_session_turns 展开。"
-}
 ```
 
 [架构与数据边界](DESIGN.md) · [接口与协议说明](docs/01-interfaces-and-protocols.md) · [核心能力验收跟踪](docs/06-context-core-tickets.md)

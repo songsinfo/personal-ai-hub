@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="174" viewBox="0 0 1000 174" role="img" aria-labelledby="title desc">
+  <title id="title">Personal AI Hub 的本地优先架构</title>
+  <desc id="desc">不同客户端通过本机中枢检索个人记忆和项目知识。需要委派时，中枢按任务选取上下文，交给可替换的模型或 Agent。</desc>
+  <rect width="1000" height="174" rx="16" fill="#f1f5f9"/>
+  <rect x="18" y="18" width="260" height="138" rx="12" fill="white" stroke="#cbd5e1"/>
+  <rect x="359" y="18" width="282" height="138" rx="12" fill="#103f46"/>
+  <rect x="722" y="18" width="260" height="138" rx="12" fill="white" stroke="#cbd5e1"/>
+  <path d="M284 87h69m-61-7-8 7 8 7m53-14 8 7-8 7M647 87h69m-61-7-8 7 8 7m53-14 8 7-8 7" fill="none" stroke="#0f766e" stroke-width="2.4"/>
+  <g text-anchor="middle" font-family="Segoe UI, Microsoft YaHei, PingFang SC, sans-serif" font-size="19" fill="#334155">
+    <g font-size="23" font-weight="bold" fill="#0f172a">
+      <text x="148" y="58">客户端</text>
+      <text x="500" y="58" fill="white">Personal AI Hub</text>
+      <text x="852" y="58">模型与 Agent</text>
+    </g>
+    <text x="148" y="97">Codex · Claude Code</text>
+    <text x="148" y="127">Antigravity · Telegram</text>
+    <text x="318" y="70" fill="#0f766e" font-size="17">接入</text>
+    <text x="500" y="97" fill="#99f6e4" font-weight="bold">记忆与知识保存在本机</text>
+    <text x="500" y="127" fill="white">按需检索 · 控制共享范围</text>
+    <text x="682" y="70" fill="#0f766e" font-size="16">可选委派</text>
+    <text x="852" y="97">按任务选择执行方</text>
+    <text x="852" y="127">接收相关背景，返回结果</text>
+  </g>
+</svg>
