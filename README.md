@@ -1,21 +1,93 @@
 # Personal AI Hub
 
-Personal AI Hub 让 Codex、Claude Code 和 Antigravity 复用已发布的项目背景，也能让你在一个客户端找回另一个客户端的对话。笔记、会话索引和待审建议保存在本机。按需接入模型执行器、Cloudflare Access 或 Telegram。
+**面向 Codex、Claude Code 与 Antigravity 的本地优先 AI 上下文、双层记忆治理与协同中枢（MCP + CLI）。**
+将项目知识发布、跨端会话增量索引、**常驻/情境双层长期记忆**、零模型任务交接、双向代码互评与受控委派放在同一台设备上：所有数据默认保存在仓库外的本机 SQLite 库与受控 Markdown 中，私人草稿、已发布项目背景、自动提炼记忆与执行权限通过显式确认和最小权限连接严格隔离。
 
-| 你想做什么 | 使用入口 | 可读取的内容 |
+## 系统架构
+
+```mermaid
+flowchart LR
+    subgraph Clients["多端接入"]
+        IDE["Codex · Claude Code · Antigravity"]
+        Remote["HTTP MCP · Cloudflare Access"]
+        TG["已配对 Telegram 私聊"]
+    end
+
+    subgraph Hub["Personal AI Hub 本机中枢 (分级鉴权 · Token 预算 · 出站脱敏)"]
+        Proj["项目 MCP (search_context · brief · propose_memory)"]
+        Asst["个人助手 MCP (记忆召回 · 会话检索 · prepare_handoff)"]
+        Rev["双向互评 MCP (serve-review)"]
+        Deleg["选路 · 后台任务 · 审批委派"]
+    end
+
+    subgraph MemoryLayer["上下文与双层记忆引擎 (仓库外 SQLite FTS5 + Markdown)"]
+        Notes["项目笔记三态库: inbox 待审 -> private 私人 -> shared 已发布"]
+        Episodes["三端会话增量索引 (episodes · 游标续读 · 30 天删除隔离)"]
+        LTM["双层长期记忆库: 常驻 USER.md + 情境 FACTS.md (待审推断 · 证据链 · 手改同步 · 版本 undo)"]
+        Vault["Obsidian 章节索引 (FTS5 trigram · 过滤 private)"]
+    end
+
+    subgraph ExecLayer["受控执行层"]
+        Exec["本机 CLI 只读沙箱与云端执行器"]
+    end
+
+    IDE --> Proj
+    IDE --> Asst
+    IDE -->|"Codex 与 Antigravity 互评"| Rev
+    Remote -->|"最小权限连接令牌"| Proj
+    Remote -.->|"显式授权时按范围开放"| Asst
+    TG -->|"查简报 / 审批方案"| Deleg
+
+    Proj -->|"propose_memory 入箱 / 仅读 shared"| Notes
+    Asst -->|"检索 · prepare_handoff"| Episodes
+    Asst -->|"get_core_memory · search_memory"| LTM
+    Asst -->|"search_obsidian"| Vault
+    Episodes -->|"memory consolidate 提炼 / 删除级联隔离"| LTM
+    Asst -->|"ask_agent 选路"| Deleg
+    Deleg -->|"租约心跳队列 / SHA-256 确认"| Exec
+    Rev -->|"工作区快照校验 + 防递归锁"| Exec
+```
+
+## 入口与效果速览
+
+| 你想做什么 | 使用入口 / MCP 工具 | 可读取的内容与安全边界 |
 | --- | --- | --- |
-| 给客户端共享一个项目的背景 | `serve --project … --client …`（stdio MCP） | 该项目中经 `publish --confirm` 发布的笔记 |
-| 让自己的助手接着上次的工作 | `serve-assistant`（stdio MCP） | 跨客户端会话、个人记忆和已登记的 Obsidian，可调用下游 Agent |
-| 接入支持 Streamable HTTP 的客户端 | `daemon run` | 按令牌读取项目笔记和简报，可显式授权个人助手工具 |
-| 从手机查看项目或审批仓库修改 | `daemon run` 配合 Telegram Bot | 已配对的私聊可查简报、检索共享笔记和操作委派 |
+| 给多个客户端共享同一项目背景 | `serve --project … --client …`（stdio MCP） | 仅限该项目中经 `publish --confirm` 发布的共享笔记；客户端提案先进 `inbox` 待审，私人库不可见 |
+| 跨会话沉淀与召回长期记忆 | `serve-assistant` → `get_core_memory` / `search_memory` | 从空闲会话提炼常驻偏好（`USER.md`）与项目事实（`FACTS.md`），绑定原话证据；推断需审批，支持手改双向吸收、版本历史与 `memory undo`，源会话删除级联隔离 |
+| 跨客户端找回对话并接着开发 | `serve-assistant` → `prepare_handoff` / `search_sessions` | 增量索引三端本地会话与已登记 Obsidian；交接包在预算内提取关键轮次，零额外模型调用 |
+| Codex 与 Antigravity 双向代码互评 | `serve-review --client codex`（或 `antigravity`） | 只读采集已登记 Git 根目录的未提交变更，拦截敏感文件名与并发递归，返回 `PASS` / `NEEDS_FIX` / `INCOMPLETE` / `NO_CHANGES` |
+| 接入 Streamable HTTP 或远程客户端 | `daemon run` + `connection issue` / Cloudflare Access | 默认仅开放单项目已发布内容与 800-token 简报；会话、记忆、笔记库与委派能力需逐项显式授予 |
+| 从手机查看简报或审批仓库修改 | `daemon run` 配合 Telegram Bot | 已配对私聊可查共享简报、路由分析，并对允许写入的项目按一次性哈希审批冻结方案 |
 
-## 跨客户端继续工作（开发分支）
+### 实际效果示例：跨客户端零模型任务交接（`prepare_handoff`）
 
-在已注册项目上运行 `memory sync`，再用 `memory search 关键词 --project demo --group-by session` 找到会话。用 `handoff preview demo --session-id 会话ID` 查看交接内容。切换客户端后也可以用本机 stdio MCP 的 `prepare_handoff`，无需委派或新增模型调用。
+在 Codex 完成前半段开发后切换到 Antigravity，直接调用 `prepare_handoff`（或本机运行 `memory sync` 后执行 `handoff preview rag-demo --query "混合检索" --max-tokens 800`），Hub 无需调用大模型即可在预算内保留**原始需求、最新进展与明确修订决策**，折叠中间排查轮次并标注未独立验证项（以下为虚构会话实跑输出，省略 `snapshot_id` 与空 `missing_roles`）：
 
-升级前停止 daemon 和所有写入端，备份整个数据目录及另行配置的 Markdown 输出目录。在隔离副本中检查 `memory status`、`connection list`、`memory quarantine list`，确认旧版授权和记忆记录完好后再切换。升级失败时保留失败副本及最新的吊销、隔离清单。恢复旧备份前保持远端关闭，运行 `personal-ai-hub --home 最新目录 check-restore 候选目录`，再逐项核对受限数据和授权。不要将含已清理正文或有效旧凭据的副本重新上线。
+```json
+{
+  "status": "ready",
+  "project": "rag-demo",
+  "sections": [
+    { "turn_index": 0, "text": "[user #0]\n实现混合检索：BM25 + 向量召回，用 RRF(k=60) 融合，严格隔离私人笔记。" },
+    { "turn_index": 2, "text": "[assistant #2]\n已完成 SQLite FTS5 trigram 召回与 RRF 融合逻辑，待补齐跨项目权限单测。" },
+    { "turn_index": 3, "text": "[user #3]\n已确认决策：暂不接外部重排 API，先保证纯本机离线可跑。" }
+  ],
+  "refs": [
+    { "session_id": "codex:01a2-demo", "turn_index": 0 },
+    { "session_id": "codex:01a2-demo", "turn_index": 2 },
+    { "session_id": "codex:01a2-demo", "turn_index": 3 }
+  ],
+  "omitted": [{ "reason": "intermediate_turns", "count": 1 }],
+  "budget": 800,
+  "used_estimate": 94,
+  "tool_evidence": "unavailable",
+  "git_status": "unknown",
+  "annotation_turns": [3],
+  "notice": "对话仅供参考。助手陈述未经独立验证，可通过 get_session_turns 展开。"
+}
+```
 
-[接口及操作说明](docs/01-interfaces-and-protocols.md#本机会话索引和后台任务) · [验收跟踪](docs/06-context-core-tickets.md)
+[架构与数据边界](DESIGN.md) · [接口与协议说明](docs/01-interfaces-and-protocols.md) · [核心能力验收跟踪](docs/06-context-core-tickets.md)
 
 ## 1. Windows 快速开始（PowerShell）
 
@@ -80,13 +152,15 @@ claude mcp add --scope local --transport stdio personal-ai-hub -- "$python" -m p
 codex mcp add personal-ai-assistant -- "$python" -m personal_ai_hub --home "$homeDir" serve-assistant
 ```
 
-| 想问的问题 | 助手工具 | 对应的本机操作 |
+| 想问的问题 | 助手 / 互评工具 | 对应的本机操作 |
 | --- | --- | --- |
-| “刚才在另一个客户端聊到哪了？” | `get_recent_sessions`、`search_sessions` | `memory recent --limit 3` 或 `memory search "关键词" --source codex` 均会先增量索引本机会话 |
+| “刚才在另一个客户端聊到哪了？” | `get_recent_sessions`、`search_sessions`、`get_session_turns` | `memory recent --limit 3` 或 `memory search "关键词" --project rag-demo --group-by session` |
+| “接着上次的会话继续开发，别丢约束” | `prepare_handoff` | 先 `memory sync`，再用 `handoff preview rag-demo --session-id 会话ID` 预览只读交接包 |
 | “我之前定过什么偏好或项目约束？” | `get_core_memory`、`search_memory` | `memory recall "关键词" --project rag-demo` 查看常驻偏好及相关事实 |
 | “我的笔记里怎么说？” | `list_sources`、`search_obsidian` | 用 `config add-obsidian "目录"` 登记 Markdown 笔记库 |
 | “Notion 里怎么说？” | 客户端自己的 Notion MCP，或 Hub 的 `ask_agent` | 委派需要先在执行端的 Codex 或 Antigravity 配好 Notion MCP。含 `Notion` 的问题默认跳过选路模型并优先发给 Codex |
 | “让哪个 Agent 处理这个问题？” | `ask_agent` | `ask` 可路由到 DeepSeek、OpenAI、Claude Code、Antigravity 或 Codex。用 `config add-project 项目标识 "目录"` 登记本地项目 |
+| “让对端 Agent 审查当前未提交改动” | `serve-review` 的 `review_with_codex` / `review_with_antigravity` | 两端注册 `peer_code_review` stdio MCP，详见 [Codex 与 Antigravity 互评](docs/01-interfaces-and-protocols.md#codex-与-antigravity-互评) |
 
 MCP 的 `ask_agent` 默认等待 20 秒，随后可用返回的 `task_id` 调用 `get_task_result`。也可以在本机用 `task show ID` 或 `task list` 查看。CLI 的 `ask` 同步等待结果。任务、选路和工具权限详见 [接口与协议](docs/01-interfaces-and-protocols.md)。
 
@@ -144,7 +218,7 @@ $plan.stdin | ConvertFrom-Json | ConvertTo-Json -Depth 10
 
 本地 stdio 和回环 HTTP 约束的是连接位置，工具返回的内容仍可能进入客户端所用模型的上下文或日志。请将数据目录和记忆输出放在有访问控制的位置。Hub 的 SQLite 文件未加密，同一系统账号下有文件权限的程序可以读取。
 
-升级前退出 MCP 客户端、停止 daemon 并备份数据目录，再安装新版并对原目录运行一次 `init`。从 v0.1.0 升级时会补上共享索引的更新触发器，保留原有笔记。请使用本机磁盘。Hub 在包含 WAL 修复的 SQLite 版本上为笔记库启用 WAL，其余版本使用回滚日志。两种模式均最多等待 5 秒获取锁。[SQLite WAL 修复说明](https://sqlite.org/wal.html#the_wal_reset_bug)
+升级前退出 MCP 客户端、停止 daemon 和所有写入端，完整备份数据目录及另行配置的 Markdown 输出目录。安装新版后，建议先在隔离备份副本中运行升级并检查 `memory status`、`connection list`、`memory quarantine list`，确认旧版授权和记忆记录完好后再对正式目录运行一次 `init`（从 v0.1.0 升级时会补上共享索引的更新触发器并保留原有笔记）。升级失败时保留失败副本及最新的吊销、隔离清单。恢复旧备份前保持远端关闭，运行 `personal-ai-hub --home 最新目录 check-restore 候选目录`，再逐项核对受限数据和授权；不要将含已清理正文或有效旧凭据的副本重新上线。请使用本机磁盘。Hub 在包含 WAL 修复的 SQLite 版本上为笔记库启用 WAL，其余版本使用回滚日志。两种模式均最多等待 5 秒获取锁。[SQLite WAL 修复说明](https://sqlite.org/wal.html#the_wal_reset_bug)
 
 在仓库根目录运行 Python 回归测试：
 
