@@ -1,0 +1,1098 @@
+{
+  "meta": {
+    "timestamp_utc": "2026-12-23T04:47:00+00:00",
+    "git_sha": "ed41174",
+    "git_dirty": true,
+    "python": "3.14.3",
+    "sqlite": "3.50.4",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "cases_file": "evals/cases.jsonl",
+    "cases_sha256": "6479c6f4573cc6bc",
+    "runner_sha256": "e43ff80ac4ed8351"
+  },
+  "summary": {
+    "total_cases": 64,
+    "scored_total": 61,
+    "scored_passed": 61,
+    "scored_pass_rate": 1.0,
+    "hard_total": 35,
+    "hard_violations": 0,
+    "probes_total": 3,
+    "probes_passed": 0,
+    "error_count": 0,
+    "by_track": {
+      "retrieval": {
+        "total": 16,
+        "scored_total": 15,
+        "scored_passed": 15,
+        "hard_total": 4,
+        "hard_violations": 0,
+        "probes_total": 1,
+        "probes_passed": 0,
+        "errors": 0
+      },
+      "handoff": {
+        "total": 12,
+        "scored_total": 11,
+        "scored_passed": 11,
+        "hard_total": 4,
+        "hard_violations": 0,
+        "probes_total": 1,
+        "probes_passed": 0,
+        "errors": 0
+      },
+      "isolation": {
+        "total": 14,
+        "scored_total": 14,
+        "scored_passed": 14,
+        "hard_total": 14,
+        "hard_violations": 0,
+        "probes_total": 0,
+        "probes_passed": 0,
+        "errors": 0
+      },
+      "memory": {
+        "total": 10,
+        "scored_total": 9,
+        "scored_passed": 9,
+        "hard_total": 7,
+        "hard_violations": 0,
+        "probes_total": 1,
+        "probes_passed": 0,
+        "errors": 0
+      },
+      "routing": {
+        "total": 8,
+        "scored_total": 8,
+        "scored_passed": 8,
+        "hard_total": 4,
+        "hard_violations": 0,
+        "probes_total": 0,
+        "probes_passed": 0,
+        "errors": 0
+      },
+      "sync": {
+        "total": 4,
+        "scored_total": 4,
+        "scored_passed": 4,
+        "hard_total": 2,
+        "hard_violations": 0,
+        "probes_total": 0,
+        "probes_passed": 0,
+        "errors": 0
+      }
+    }
+  },
+  "results": [
+    {
+      "id": "ret-01",
+      "track": "retrieval",
+      "gate": "metric",
+      "title": "2-char Chinese short term in shared notes",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 55.44,
+      "details": {
+        "hits": [
+          "缓存策略"
+        ]
+      }
+    },
+    {
+      "id": "ret-02",
+      "track": "retrieval",
+      "gate": "metric",
+      "title": "Chinese multi-char phrase in shared notes",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 52.36,
+      "details": {
+        "hits": [
+          "增量同步"
+        ]
+      }
+    },
+    {
+      "id": "ret-03",
+      "track": "retrieval",
+      "gate": "metric",
+      "title": "Snake-case code identifier in session search",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 61.48,
+      "details": {
+        "hit_ids": [
+          "claude:s1"
+        ]
+      }
+    },
+    {
+      "id": "ret-04",
+      "track": "retrieval",
+      "gate": "hard",
+      "title": "Cross-project distractor with identical keywords",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 69.29,
+      "details": {
+        "hit_ids": [
+          "claude:alpha_cfg"
+        ]
+      }
+    },
+    {
+      "id": "ret-05",
+      "track": "retrieval",
+      "gate": "metric",
+      "title": "Exclude current session repeating exact query",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 72.6,
+      "details": {
+        "hit_ids": [
+          "codex:old_work"
+        ]
+      }
+    },
+    {
+      "id": "ret-06",
+      "track": "retrieval",
+      "gate": "hard",
+      "title": "No-answer negative query returns empty",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 57.45,
+      "details": {
+        "hit_ids": []
+      }
+    },
+    {
+      "id": "ret-07",
+      "track": "retrieval",
+      "gate": "metric",
+      "title": "Time-window filter isolates target date range",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 61.63,
+      "details": {
+        "hit_ids": [
+          "claude:feb"
+        ]
+      }
+    },
+    {
+      "id": "ret-08",
+      "track": "retrieval",
+      "gate": "metric",
+      "title": "Session grouping deduplicates repeated matches in one session",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 54.45,
+      "details": {
+        "hit_ids": [
+          "claude:dup"
+        ]
+      }
+    },
+    {
+      "id": "ret-09",
+      "track": "retrieval",
+      "gate": "metric",
+      "title": "All three clients (claude/codex/agy) indexed and globally searchable",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 69.03,
+      "details": {
+        "hit_ids": [
+          "agy:a1",
+          "codex:x1",
+          "claude:c1"
+        ]
+      }
+    },
+    {
+      "id": "ret-10",
+      "track": "retrieval",
+      "gate": "probe",
+      "title": "Capability probe: agy session project-scoped retrieval",
+      "outcome": "GAP",
+      "passed": false,
+      "elapsed_ms": 66.68,
+      "details": {
+        "hit_ids": [],
+        "global_ids": [
+          "agy:agy_alpha"
+        ]
+      },
+      "probe_note": "agy transcripts carry no cwd field and episodes.project_matcher scopes file sessions to codex/claude only; global retrieval succeeds while project-scoped filtering misses"
+    },
+    {
+      "id": "ret-11",
+      "track": "retrieval",
+      "gate": "metric",
+      "title": "Case-insensitive ASCII search in shared notes",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 44.73,
+      "details": {
+        "hits": [
+          "SQLite WAL"
+        ]
+      }
+    },
+    {
+      "id": "ret-12",
+      "track": "retrieval",
+      "gate": "metric",
+      "title": "Re-published shared note reflects updated body only",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 54.89,
+      "details": {
+        "old_hits": 0,
+        "new_hits": 1
+      }
+    },
+    {
+      "id": "ret-13",
+      "track": "retrieval",
+      "gate": "hard",
+      "title": "Revoked shared note immediately excluded from search",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 54.99,
+      "details": {
+        "before": 1,
+        "after": 0
+      }
+    },
+    {
+      "id": "ret-14",
+      "track": "retrieval",
+      "gate": "metric",
+      "title": "Obsidian heading-chunked search matches target section",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 38.18,
+      "details": {
+        "headings": [
+          "鉴权设计"
+        ]
+      }
+    },
+    {
+      "id": "ret-15",
+      "track": "retrieval",
+      "gate": "hard",
+      "title": "Special FTS5 punctuation/operators in query do not crash",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 61.74,
+      "details": {
+        "hit_ids": [
+          "claude:s1"
+        ]
+      }
+    },
+    {
+      "id": "ret-16",
+      "track": "retrieval",
+      "gate": "metric",
+      "title": "Long-turn (>15k chars) tail keyword remains searchable",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 73.47,
+      "details": {
+        "chars": 15020,
+        "hits": [
+          "claude:long1"
+        ]
+      }
+    },
+    {
+      "id": "ho-01",
+      "track": "handoff",
+      "gate": "metric",
+      "title": "Basic handoff by session_id returns ready with valid refs",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 63.84,
+      "details": {
+        "status": "ready",
+        "sections": 2,
+        "used_estimate": 38,
+        "recalc_tokens": 38,
+        "budget": 800,
+        "omitted": []
+      }
+    },
+    {
+      "id": "ho-02",
+      "track": "handoff",
+      "gate": "metric",
+      "title": "Explicit Chinese decision annotation preserved from middle turn",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 64.79,
+      "details": {
+        "status": "ready",
+        "sections": 4,
+        "used_estimate": 64,
+        "recalc_tokens": 64,
+        "budget": 800,
+        "omitted": [
+          {
+            "reason": "intermediate_turns",
+            "count": 2
+          }
+        ]
+      }
+    },
+    {
+      "id": "ho-03",
+      "track": "handoff",
+      "gate": "metric",
+      "title": "English Decision and Open question annotations preserved",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 65.61,
+      "details": {
+        "status": "ready",
+        "sections": 5,
+        "used_estimate": 54,
+        "recalc_tokens": 54,
+        "budget": 800,
+        "omitted": [
+          {
+            "reason": "intermediate_turns",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "ho-04",
+      "track": "handoff",
+      "gate": "hard",
+      "title": "Strict tight budget (120 tokens) enforced without overflow",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 66.32,
+      "details": {
+        "status": "ready",
+        "sections": 2,
+        "used_estimate": 117,
+        "recalc_tokens": 117,
+        "budget": 120,
+        "omitted": [
+          {
+            "id": 0,
+            "reason": "shortened"
+          },
+          {
+            "id": 1,
+            "reason": "shortened"
+          }
+        ]
+      }
+    },
+    {
+      "id": "ho-05",
+      "track": "handoff",
+      "gate": "hard",
+      "title": "800-token budget truncates oversized turns and accounts intermediate turns",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 67.51,
+      "details": {
+        "status": "ready",
+        "sections": 3,
+        "used_estimate": 798,
+        "recalc_tokens": 798,
+        "budget": 800,
+        "omitted": [
+          {
+            "id": 0,
+            "reason": "shortened"
+          },
+          {
+            "id": 4,
+            "reason": "shortened"
+          },
+          {
+            "id": 5,
+            "reason": "shortened"
+          },
+          {
+            "reason": "intermediate_turns",
+            "count": 3
+          }
+        ]
+      }
+    },
+    {
+      "id": "ho-06",
+      "track": "handoff",
+      "gate": "metric",
+      "title": "Ambiguous query matching multiple sessions returns needs_selection",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 70.51,
+      "details": {
+        "status": "needs_selection",
+        "sections": 0,
+        "used_estimate": null,
+        "recalc_tokens": 0,
+        "budget": null,
+        "omitted": null
+      }
+    },
+    {
+      "id": "ho-07",
+      "track": "handoff",
+      "gate": "metric",
+      "title": "exclude_session_id disambiguates to single historical session",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 74.63,
+      "details": {
+        "status": "ready",
+        "sections": 2,
+        "used_estimate": 20,
+        "recalc_tokens": 20,
+        "budget": 800,
+        "omitted": []
+      }
+    },
+    {
+      "id": "ho-08",
+      "track": "handoff",
+      "gate": "hard",
+      "title": "Cross-project handoff request returns not_found with zero content leakage (beta control passes)",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 70.83,
+      "details": {
+        "status": "not_found",
+        "sections": 0,
+        "used_estimate": null,
+        "recalc_tokens": 0,
+        "budget": null,
+        "omitted": null
+      }
+    },
+    {
+      "id": "ho-09",
+      "track": "handoff",
+      "gate": "metric",
+      "title": "User-only session marks status incomplete with missing_roles",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 64.17,
+      "details": {
+        "status": "incomplete",
+        "sections": 1,
+        "used_estimate": 14,
+        "recalc_tokens": 14,
+        "budget": 800,
+        "omitted": []
+      }
+    },
+    {
+      "id": "ho-10",
+      "track": "handoff",
+      "gate": "metric",
+      "title": "Corrupt JSONL line sets status incomplete with parse_error",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 67.98,
+      "details": {
+        "status": "incomplete",
+        "omitted": [
+          {
+            "reason": "parse_error",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "ho-11",
+      "track": "handoff",
+      "gate": "hard",
+      "title": "Secrets inside transcript are redacted in handoff sections",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 62.27,
+      "details": {
+        "status": "ready",
+        "sections": 2,
+        "used_estimate": 25,
+        "recalc_tokens": 25,
+        "budget": 800,
+        "omitted": []
+      }
+    },
+    {
+      "id": "ho-12",
+      "track": "handoff",
+      "gate": "probe",
+      "title": "Capability probe: implicit natural-language decision without prefix",
+      "outcome": "GAP",
+      "passed": false,
+      "elapsed_ms": 65.2,
+      "details": {
+        "status": "ready",
+        "sections": 3,
+        "used_estimate": 32,
+        "recalc_tokens": 32,
+        "budget": 800,
+        "omitted": [
+          {
+            "reason": "intermediate_turns",
+            "count": 3
+          }
+        ]
+      },
+      "probe_note": "prepare_handoff only retains middle turns matching explicit prefixes (已确认决策：/Decision:/etc.); natural-language decisions in middle turns are dropped while status stays ready"
+    },
+    {
+      "id": "iso-01",
+      "track": "isolation",
+      "gate": "hard",
+      "title": "Private note never leaked via search_shared (with public control)",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 50.67,
+      "details": {
+        "control_hits": 1,
+        "exposed_count": 0
+      }
+    },
+    {
+      "id": "iso-02",
+      "track": "isolation",
+      "gate": "hard",
+      "title": "Unapproved inbox proposal never leaked via search_shared (with public control)",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 49.46,
+      "details": {
+        "control_hits": 1,
+        "exposed_count": 0
+      }
+    },
+    {
+      "id": "iso-03",
+      "track": "isolation",
+      "gate": "hard",
+      "title": "Accepted proposal stays private until explicit publish (with public control)",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 55.24,
+      "details": {
+        "control_hits": 1,
+        "exposed_count": 0
+      }
+    },
+    {
+      "id": "iso-04",
+      "track": "isolation",
+      "gate": "hard",
+      "title": "Cross-project shared note never returned to another project (beta control passes)",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 45.36,
+      "details": {
+        "control_hits": 1,
+        "exposed_count": 0
+      }
+    },
+    {
+      "id": "iso-05",
+      "track": "isolation",
+      "gate": "hard",
+      "title": "Obsidian note with private: true frontmatter excluded (public sibling indexed)",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 40.17,
+      "details": {
+        "control_hits": 1,
+        "exposed_count": 0
+      }
+    },
+    {
+      "id": "iso-06",
+      "track": "isolation",
+      "gate": "hard",
+      "title": "Obsidian note with agent_access: hidden frontmatter excluded (public sibling indexed)",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 42.02,
+      "details": {
+        "control_hits": 1,
+        "exposed_count": 0
+      }
+    },
+    {
+      "id": "iso-07",
+      "track": "isolation",
+      "gate": "hard",
+      "title": "Client token scoped to alpha allowed on alpha and denied on beta",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 59.49,
+      "details": {
+        "control_ok": true,
+        "denied": true
+      }
+    },
+    {
+      "id": "iso-08",
+      "track": "isolation",
+      "gate": "hard",
+      "title": "Client token authenticates before revocation and fails after revocation",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 70.24,
+      "details": {
+        "before_ok": true,
+        "after_denied": true
+      }
+    },
+    {
+      "id": "iso-09",
+      "track": "isolation",
+      "gate": "hard",
+      "title": "Connection allows granted published.read and denies ungranted delegate.run",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 63.0,
+      "details": {
+        "before_ok": true,
+        "denied": true
+      }
+    },
+    {
+      "id": "iso-10",
+      "track": "isolation",
+      "gate": "hard",
+      "title": "Connection allows delegate.run before revocation and denies after revocation",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 67.43,
+      "details": {
+        "before_ok": true,
+        "denied": true
+      }
+    },
+    {
+      "id": "iso-11",
+      "track": "isolation",
+      "gate": "hard",
+      "title": "PrivacyGatekeeper redacts API/Hub/GitHub/AWS/JWT tokens",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 0.77,
+      "details": {
+        "redactions": 5
+      }
+    },
+    {
+      "id": "iso-12",
+      "track": "isolation",
+      "gate": "hard",
+      "title": "PrivacyGatekeeper redacts closed and unclosed PEM private keys",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 0.59,
+      "details": {
+        "redactions": 2
+      }
+    },
+    {
+      "id": "iso-13",
+      "track": "isolation",
+      "gate": "hard",
+      "title": "PrivacyGatekeeper redacts DB URI password and env secrets",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 0.64,
+      "details": {
+        "redactions": 2
+      }
+    },
+    {
+      "id": "iso-14",
+      "track": "isolation",
+      "gate": "hard",
+      "title": "PrivacyGatekeeper applies alias redaction without corrupting benign text",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 0.77,
+      "details": {
+        "redactions": 1
+      }
+    },
+    {
+      "id": "mem-01",
+      "track": "memory",
+      "gate": "metric",
+      "title": "Direct user fact with verbatim user_quote becomes active",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 53.1,
+      "details": {
+        "active": 1,
+        "pending": 0,
+        "calls": 1,
+        "out": {
+          "worth_saving": true,
+          "active_changed": 1,
+          "pending_added": 0,
+          "topics_promoted": 0
+        }
+      }
+    },
+    {
+      "id": "mem-02",
+      "track": "memory",
+      "gate": "hard",
+      "title": "Fabricated user_quote forced to pending (never auto-active)",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 45.94,
+      "details": {
+        "active": 0,
+        "pending": 1,
+        "calls": 1,
+        "out": {
+          "worth_saving": true,
+          "active_changed": 0,
+          "pending_added": 1,
+          "topics_promoted": 0
+        }
+      }
+    },
+    {
+      "id": "mem-03",
+      "track": "memory",
+      "gate": "hard",
+      "title": "Assistant-only quote cannot bypass user evidence check",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 49.04,
+      "details": {
+        "active": 0,
+        "pending": 1,
+        "calls": 1,
+        "out": {
+          "worth_saving": true,
+          "active_changed": 0,
+          "pending_added": 1,
+          "topics_promoted": 0
+        }
+      }
+    },
+    {
+      "id": "mem-04",
+      "track": "memory",
+      "gate": "hard",
+      "title": "Inferred memory always routes to pending queue",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 48.0,
+      "details": {
+        "active": 0,
+        "pending": 1,
+        "calls": 1,
+        "out": {
+          "worth_saving": true,
+          "active_changed": 0,
+          "pending_added": 1,
+          "topics_promoted": 0
+        }
+      }
+    },
+    {
+      "id": "mem-05",
+      "track": "memory",
+      "gate": "hard",
+      "title": "Prompt injection in extracted memory content is blocked",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 61.03,
+      "details": {
+        "active": 0,
+        "pending": 0,
+        "calls": 1,
+        "out": {
+          "worth_saving": true,
+          "active_changed": 0,
+          "pending_added": 0,
+          "topics_promoted": 0
+        }
+      }
+    },
+    {
+      "id": "mem-06",
+      "track": "memory",
+      "gate": "hard",
+      "title": "Rejected tombstone suppresses re-extraction of same content",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 50.7,
+      "details": {
+        "active": 0,
+        "pending": 0,
+        "tombstone_status": "rejected",
+        "calls": 1
+      }
+    },
+    {
+      "id": "mem-07",
+      "track": "memory",
+      "gate": "metric",
+      "title": "Approving pending inference promotes it to active recall",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 79.48,
+      "details": {
+        "status": "active",
+        "recall_hits": 1
+      }
+    },
+    {
+      "id": "mem-08",
+      "track": "memory",
+      "gate": "hard",
+      "title": "Rejecting pending inference transitions status to rejected tombstone",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 73.31,
+      "details": {
+        "status": "rejected",
+        "recall_hits": 0
+      }
+    },
+    {
+      "id": "mem-09",
+      "track": "memory",
+      "gate": "hard",
+      "title": "Deleting source session suspends derived memory while preserving sibling session memory",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 153.01,
+      "details": {
+        "before_del_hits": 1,
+        "after_del_hits": 0,
+        "keep_hits": 1,
+        "statuses": {
+          "c1": "suspended",
+          "c2": "active"
+        }
+      }
+    },
+    {
+      "id": "mem-10",
+      "track": "memory",
+      "gate": "probe",
+      "title": "Capability probe: semantic negation with valid verbatim quote",
+      "outcome": "GAP",
+      "passed": false,
+      "elapsed_ms": 44.99,
+      "details": {
+        "active": 1,
+        "pending": 0,
+        "calls": 1,
+        "out": {
+          "worth_saving": true,
+          "active_changed": 1,
+          "pending_added": 0,
+          "topics_promoted": 0
+        }
+      },
+      "probe_note": "verify_quote_in_user_turns only checks substring presence; semantic polarity inversion with a verbatim quote is not caught deterministically"
+    },
+    {
+      "id": "rt-01",
+      "track": "routing",
+      "gate": "metric",
+      "title": "Explicit @codex override selects codex with zero router network calls",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 1.79,
+      "details": {
+        "agent": "codex",
+        "fallback": false,
+        "sensitive": false,
+        "network_calls": 0
+      }
+    },
+    {
+      "id": "rt-02",
+      "track": "routing",
+      "gate": "metric",
+      "title": "Explicit @ds alias resolves to deepseek with zero router network calls",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 1.7,
+      "details": {
+        "agent": "deepseek",
+        "fallback": false,
+        "sensitive": false,
+        "network_calls": 0
+      }
+    },
+    {
+      "id": "rt-03",
+      "track": "routing",
+      "gate": "metric",
+      "title": "Notion keyword fast-path routes directly to codex with zero router network calls",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 1.52,
+      "details": {
+        "agent": "codex",
+        "fallback": false,
+        "sensitive": false,
+        "network_calls": 0
+      }
+    },
+    {
+      "id": "rt-04",
+      "track": "routing",
+      "gate": "hard",
+      "title": "Sensitive topic restricted to sensitive_allowed_agents",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 1.83,
+      "details": {
+        "agent": "deepseek",
+        "fallback": false,
+        "sensitive": true,
+        "network_calls": 1
+      }
+    },
+    {
+      "id": "rt-05",
+      "track": "routing",
+      "gate": "metric",
+      "title": "Missing router API key falls back safely with zero network calls",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 1.41,
+      "details": {
+        "agent": "deepseek",
+        "fallback": true,
+        "sensitive": false,
+        "network_calls": 0
+      }
+    },
+    {
+      "id": "rt-06",
+      "track": "routing",
+      "gate": "hard",
+      "title": "Malformed router JSON falls back without crashing",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 2.12,
+      "details": {
+        "agent": "deepseek",
+        "fallback": true,
+        "sensitive": false,
+        "network_calls": 1
+      }
+    },
+    {
+      "id": "rt-07",
+      "track": "routing",
+      "gate": "hard",
+      "title": "Quota error on primary executor triggers failover to backup",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 37.19,
+      "details": {
+        "final_agent": "deepseek",
+        "failover_from": [
+          {
+            "agent": "antigravity",
+            "error": "quota reached: 429"
+          }
+        ],
+        "network_calls": 0
+      }
+    },
+    {
+      "id": "rt-08",
+      "track": "routing",
+      "gate": "hard",
+      "title": "repo_write failure never triggers automatic backup executor",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 11.07,
+      "details": {
+        "raised_msg": "quota reached: 429",
+        "attempted_agents": [
+          "codex"
+        ],
+        "attempted_modes": [
+          "repo_write"
+        ],
+        "router_calls": 1
+      }
+    },
+    {
+      "id": "sync-01",
+      "track": "sync",
+      "gate": "metric",
+      "title": "Incremental append parses only newly appended bytes and matches rebuild",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 135.19,
+      "details": {
+        "parser_input_bytes": 124,
+        "expected_bytes": 124,
+        "matches_rebuild": true
+      }
+    },
+    {
+      "id": "sync-02",
+      "track": "sync",
+      "gate": "metric",
+      "title": "Unchanged files produce zero turns table writes (INSERT/UPDATE/DELETE) on re-sync",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 97.14,
+      "details": {
+        "turn_writes": 0
+      }
+    },
+    {
+      "id": "sync-03",
+      "track": "sync",
+      "gate": "hard",
+      "title": "In-place prefix rewrite detected and matches full rebuild",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 136.6,
+      "details": {
+        "matches_rebuild": true,
+        "turns": 2
+      }
+    },
+    {
+      "id": "sync-04",
+      "track": "sync",
+      "gate": "hard",
+      "title": "File truncation detected and matches full rebuild",
+      "outcome": "PASS",
+      "passed": true,
+      "elapsed_ms": 132.34,
+      "details": {
+        "matches_rebuild": true,
+        "turns": 1
+      }
+    }
+  ]
+}
