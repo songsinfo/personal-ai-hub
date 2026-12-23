@@ -51,6 +51,16 @@ personal-ai-hub handoff preview rag-demo --session-id "codex:01a2-demo" --max-to
 
 </details>
 
+## 工程验证（Engineering Evidence）
+
+以下三组离线验证均可在仓库根目录一键复现流程（零外网请求、零 API 费用；延迟数值受硬件与运行环境影响，详见压测报告环境说明）：
+
+| 维度 | 实测基线（本机实测，公开可查） | 一键命令与证据 |
+| --- | --- | --- |
+| **边界评测（Eval）** | 64 条边界用例（检索、交接、隔离、记忆、路由、增量同步）：`61/61` 计分通过，`0/35` 硬门禁违规，`0` 运行时错误；另有 `3` 条已知能力边界探针（`agy` 项目归属、无前缀自然语言决策、原话语义反转）如实标记为 `GAP` | `python -m evals.run` · [评测说明](docs/evaluation.md) · [基线数据](evals/results/baseline.json) |
+| **故障排查复盘** | 针对历史提交 `7aef2b0` 的长轮次静默截断缺陷（旧版 8,000 字符上限丢尾），对比复现“仅升级库表（`storage_truncated=true` / 交接降级 `incomplete`）→ 同源重建（15,025 字符召回、2 页拼接、`ready`）→ 超过 250,000 上限显式降级” | `python -m evals.repro_long_turn_truncation` · [复盘文档](docs/postmortems/long-turn-silent-truncation.md) |
+| **延迟与成本压测** | 本地零模型链路（50,000 轮 / 18.588 MB 索引）：单线程热检索 P95 `50.064 ms`，4 线程 P95 `115.793 ms`；1,000 轮交接 800-token 预算压缩率 `98.978%`（显式决策保留 `80%`）；量化 `_read_boundary()` 追加 `2,048 B` 时前缀校验读取 `5,242,880 B`（2,560× 读写放大）的正确性/性能取舍；委派本地开销与云端计费口径分离 | `python -m evals.benchmark`（快速冒烟可加 `--quick`）· [压测报告](docs/benchmark.md) · [压测基线](evals/results/benchmark_baseline.json) |
+
 ## 功能与入口
 
 | 你想做什么 | 使用入口 / MCP 工具 | 可读取的内容与安全边界 |
